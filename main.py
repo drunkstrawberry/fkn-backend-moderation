@@ -1,3 +1,8 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from os import getenv
+
+import asyncpg
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -5,7 +10,15 @@ from fastapi.responses import JSONResponse
 from routers.predict import router as predict_router
 from schemas import ValidationErrorResponse, ValidationIssue
 
-app = FastAPI(title="Модерация объявлений")
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    dsn = getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
+    async with asyncpg.create_pool(dsn, min_size=0) as pool:
+        app.state.db_pool = pool
+        yield
+
+
+app = FastAPI(title="Модерация объявлений", lifespan=lifespan)
 app.include_router(predict_router)
 
 
