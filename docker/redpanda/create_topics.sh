@@ -2,5 +2,15 @@
 set -eu
 
 cd "$(dirname "$0")/../.."
-docker compose exec -T redpanda rpk topic create moderation.requests -p 3 --if-not-exists
-docker compose exec -T redpanda rpk topic create moderation.requests.dlq -p 1 --if-not-exists
+
+create_topic() {
+    topics=$(docker compose exec -T redpanda rpk topic list)
+    if printf '%s\n' "$topics" | awk -v topic="$1" -v partitions="$2" \
+        '$1 == topic && $2 == partitions { found = 1 } END { exit !found }'; then
+        return
+    fi
+    docker compose exec -T redpanda rpk topic create "$1" -p "$2"
+}
+
+create_topic moderation.requests 3
+create_topic moderation.requests.dlq 1
