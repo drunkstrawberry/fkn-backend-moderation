@@ -1,17 +1,27 @@
 import logging
+from functools import partial
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, status
 from pydantic import BeforeValidator
 
 from repositories.items import ItemsRepository
-from repositories.moderation import ModerationRulesRepository
-from schemas import ErrorResponse, PredictRequest, ValidationErrorResponse
-from services.moderation import ModerationService
+from repositories.outbox import OutboxRepository
+from repositories.tasks import ModerationTasksRepository
+from schemas import (
+    MAX_ID,
+    AsyncPredictRequest,
+    ErrorResponse,
+    ModerationAccepted,
+    ModerationResult,
+    PredictRequest,
+    ValidationErrorResponse,
+)
+from services.audit import write_prediction
+from services.moderation import moderation
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-moderation = ModerationService(ModerationRulesRepository())
 
 
 @router.post(
@@ -23,9 +33,9 @@ moderation = ModerationService(ModerationRulesRepository())
         500: {"model": ErrorResponse, "description": "Ошибка модерации"},
     },
 )
-def predict(ad: PredictRequest) -> bool:
+def predict(ad: PredictRequest, background_tasks: BackgroundTasks) -> bool:
     try:
-        return moderation.has_violation(ad.is_verified_seller, ad.images_qty)
+        is_violation = moderation.has_violation(ad.is_verified_seller, ad.images_qty)
     except Exception as exc:
         logger.exception("Ошибка при проверке объявления")
         raise HTTPException(
@@ -33,10 +43,13 @@ def predict(ad: PredictRequest) -> bool:
             detail="Не удалось проверить объявление",
         ) from exc
 
+    background_tasks.add_task(write_prediction, ad.item_id, is_violation, "/predict")
+    return is_violation
 
-def validate_item_id(value: str) -> str:
+
+def validate_id(value: str, *, field: str) -> str:
     if not value.isascii() or not value.isdecimal():
-        raise ValueError("item_id должен быть положительным целым числом")
+        raise ValueError(f"{field} должен быть положительным целым числом")
     return value
 
 
@@ -51,14 +64,19 @@ def validate_item_id(value: str) -> str:
     },
 )
 async def simple_predict(
-    item_id: Annotated[int, BeforeValidator(validate_item_id), Query(gt=0, le=2**63 - 1)],
+    item_id: Annotated[
+        int, BeforeValidator(partial(validate_id, field="item_id")), Query(gt=0, le=MAX_ID)
+    ],
     request: Request,
+    background_tasks: BackgroundTasks,
 ) -> bool:
     try:
         async with request.app.state.db_pool.acquire() as connection:
             data = await ItemsRepository(connection).get_prediction_data(item_id)
         if data is not None:
-            return moderation.has_violation(data["is_verified"], data["images_qty"])
+            is_violation = moderation.has_violation(data["is_verified"], data["images_qty"])
+            background_tasks.add_task(write_prediction, item_id, is_violation, "/simple_predict")
+            return is_violation
     except Exception as exc:
         logger.exception("Ошибка при проверке объявления %s", item_id)
         raise HTTPException(
@@ -69,3 +87,44 @@ async def simple_predict(
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено"
     )
+
+
+@router.post(
+    "/async_predict",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        400: {"model": ValidationErrorResponse, "description": "Некорректный запрос"},
+        404: {"model": ErrorResponse, "description": "Объявление не найдено"},
+    },
+)
+async def async_predict(ad: AsyncPredictRequest, request: Request) -> ModerationAccepted:
+    async with request.app.state.db_pool.acquire() as connection, connection.transaction():
+        task = await ModerationTasksRepository(connection).create(ad.item_id)
+        if task is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено"
+            )
+        await OutboxRepository(connection).create_moderation_event(
+            task["task_id"], ad.item_id, task["created_at"]
+        )
+    return ModerationAccepted(task_id=task["task_id"], status=task["status"])
+
+
+@router.get(
+    "/moderation_result/{task_id}",
+    responses={
+        400: {"model": ValidationErrorResponse, "description": "Некорректный идентификатор"},
+        404: {"model": ErrorResponse, "description": "Задача не найдена"},
+    },
+)
+async def moderation_result(
+    task_id: Annotated[
+        int, BeforeValidator(partial(validate_id, field="task_id")), Path(gt=0, le=MAX_ID)
+    ],
+    request: Request,
+) -> ModerationResult:
+    async with request.app.state.db_pool.acquire() as connection:
+        task = await ModerationTasksRepository(connection).get(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
+    return ModerationResult(**task)

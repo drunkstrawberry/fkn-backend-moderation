@@ -10,3 +10,6 @@ class ModerationService:
             return False
 
         return images_qty < self.rules.minimum_images_for_unverified_seller()
+
+
+moderation = ModerationService(ModerationRulesRepository())

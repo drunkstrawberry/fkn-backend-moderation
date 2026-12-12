@@ -1,0 +1,3 @@
+# Замени /absolute/path/to/fkn-backend-moderation на путь к своему репозиторию.
+# При необходимости задай DATABASE_URL в crontab перед этой строкой.
+*/5 * * * * cd "/absolute/path/to/fkn-backend-moderation" && /bin/mkdir -p logs && "/absolute/path/to/fkn-backend-moderation/.venv/bin/python" -m jobs.moderation_monitor >> logs/cron.log 2>&1

@@ -10,14 +10,25 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install --no-deps -r requirements-migrations.txt
 docker compose up -d --wait
+./docker/redpanda/create_topics.sh
 pgmigrate -d db -t latest migrate
-fastapi dev
 ```
+
+Запусти каждый процесс в отдельном терминале с активированной `.venv`.
+
+| Процесс | Команда |
+| --- | --- |
+| API | `fastapi dev` |
+| Outbox relay | `python -m jobs.outbox_relay` |
+| Воркер модерации | `python -m jobs.moderation_worker` |
 
 В `requirements-migrations.txt` уже перечислены зависимости `yandex-pgmigrate`.
 Флаг `--no-deps` позволяет использовать `psycopg2-binary` без сборки `psycopg2`.
 По умолчанию приложение подключается к базе `hw` на `localhost:5435`.
 Для другого подключения укажи `DATABASE_URL` и обнови `conn` в `db/migrations.yml`.
+
+Адрес брокера по умолчанию — `localhost:9092`. Его можно изменить через
+`KAFKA_BOOTSTRAP_SERVERS`. Redpanda Console доступна на `http://localhost:8080`.
 
 OpenAPI доступна по адресу `http://127.0.0.1:8000/docs`. `GET /` возвращает
 `{"message": "Hello World"}`.
@@ -66,10 +77,47 @@ curl -X POST 'http://127.0.0.1:8000/simple_predict?item_id=42'
 При некорректном или пропущенном `item_id` код ответа — `400`,
 при отсутствии объявления — `404`, при ошибке сервиса — `500`.
 
+## Асинхронная модерация
+
+```bash
+curl -X POST http://127.0.0.1:8000/async_predict \
+  -H 'Content-Type: application/json' -d '{"item_id":42}'
+# HTTP 202: {"task_id":1,"status":"pending"}
+
+curl http://127.0.0.1:8000/moderation_result/1
+# {"task_id":1,"status":"completed","is_violation":true,"error_message":null}
+```
+
+В запросе результата подставь полученный `task_id`. Пока воркер не закончит работу,
+статус будет `pending`. При ошибке статус станет `failed`, а причина появится
+в `error_message`. Для неизвестного объявления или задачи API вернёт `404`,
+для некорректного идентификатора — `400`.
+
+API сохраняет задачу и событие одной транзакцией PostgreSQL. Relay отправляет событие
+с ключом `item_id`. Если процесс завершится между публикацией и коммитом, relay
+может повторить отправку. Воркер пропускает повторы по `event_id` и коммитит offset
+после сохранения результата или отправки в DLQ и записи статуса `failed`.
+Запись в DLQ тоже может повториться при сбое между подтверждением Kafka и коммитом БД.
+
+## Аудит и мониторинг
+
+Успешные решения `/predict` и `/simple_predict` дописываются в
+`logs/predictions.jsonl` через `BackgroundTasks`. Если процесс остановится сразу
+после ответа, аудит-запись может потеряться. Задачи модерации сохраняются в
+PostgreSQL до ответа, чтобы пережить перезапуск API и недоступность Kafka.
+
+Монитор запускается командой `python -m jobs.moderation_monitor`. Для запуска
+раз в пять минут добавь строку из `jobs/crontab.example` через `crontab -e`, заменив
+путь на абсолютный путь к репозиторию. Метрики и ошибки подключения дописываются в
+`logs/moderation_monitor.log`. Возраст самой старой задачи или записи равен
+`null`, если очередь пуста. Флаг `alert` включается, когда самой старой ожидающей
+задаче больше 600 секунд.
+
 ## Тесты
 
 Для интеграционных тестов нужен запущенный PostgreSQL с применённой миграцией.
-Фикстуры создают свои записи и удаляют их после тестов.
+Фикстуры создают свои записи и удаляют их после тестов. Producer и consumer в
+тестах замоканы, поэтому для них достаточно запустить `docker compose up -d --wait postgres`.
 
 ```bash
 python -m pip install -r requirements-dev.txt

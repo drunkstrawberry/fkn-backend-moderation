@@ -1,0 +1,44 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from os import getenv
+
+import asyncpg
+from aiokafka import AIOKafkaProducer
+from aiokafka.errors import KafkaTimeoutError
+
+RECONNECT_INTERVAL = 5
+TEMPORARY_DB_ERRORS = (
+    OSError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.CannotConnectNowError,
+    asyncpg.TooManyConnectionsError,
+    asyncpg.TransactionRollbackError,
+)
+
+
+def kafka_bootstrap_servers() -> str:
+    return getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+
+@asynccontextmanager
+async def kafka_producer() -> AsyncIterator[AIOKafkaProducer]:
+    producer = AIOKafkaProducer(
+        bootstrap_servers=kafka_bootstrap_servers(),
+        acks="all",
+        request_timeout_ms=5_000,
+    )
+    try:
+        await producer.start()
+        yield producer
+    finally:
+        await producer.stop()
+
+
+async def publish(
+    producer: AIOKafkaProducer, topic: str, *, key: bytes | None, value: bytes
+) -> None:
+    try:
+        await asyncio.wait_for(producer.send_and_wait(topic, key=key, value=value), timeout=10)
+    except TimeoutError as error:
+        raise KafkaTimeoutError(f"Нет подтверждения публикации в {topic}") from error
