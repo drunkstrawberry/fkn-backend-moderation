@@ -4,8 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, status
 from pydantic import BeforeValidator
-from redis.exceptions import RedisError
 
+from repositories.database import DatabaseUnavailable, acquire
 from repositories.outbox import OutboxRepository
 from repositories.tasks import ModerationTasksRepository
 from schemas import (
@@ -18,7 +18,7 @@ from schemas import (
     ValidationErrorResponse,
 )
 from services.audit import write_prediction
-from services.moderation import moderation
+from services.moderation import ModelError, ModelTimeout, moderation
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
     "/predict",
     response_description="true при нарушении, false при его отсутствии",
     responses={
+        503: {"model": ErrorResponse, "description": "Сервис временно недоступен"},
         400: {"model": ValidationErrorResponse, "description": "Некорректный запрос"},
         "4XX": {"model": ErrorResponse, "description": "Другая ошибка клиента"},
         500: {"model": ErrorResponse, "description": "Ошибка модерации"},
@@ -36,6 +37,8 @@ logger = logging.getLogger(__name__)
 async def predict(ad: PredictRequest, background_tasks: BackgroundTasks) -> bool:
     try:
         is_violation = await moderation.has_violation(ad.is_verified_seller, ad.images_qty)
+    except (ModelTimeout, ModelError):
+        raise
     except Exception as exc:
         logger.exception("Ошибка при проверке объявления")
         raise HTTPException(
@@ -62,6 +65,7 @@ ItemId = Annotated[
     "/simple_predict",
     response_description="true при нарушении, false при его отсутствии",
     responses={
+        503: {"model": ErrorResponse, "description": "Сервис временно недоступен"},
         400: {"model": ValidationErrorResponse, "description": "Некорректный запрос"},
         404: {"model": ErrorResponse, "description": "Объявление не найдено"},
         "4XX": {"model": ErrorResponse, "description": "Другая ошибка клиента"},
@@ -80,6 +84,8 @@ async def simple_predict(
         if is_violation is not None:
             background_tasks.add_task(write_prediction, item_id, is_violation, "/simple_predict")
             return is_violation
+    except (ModelTimeout, ModelError, DatabaseUnavailable):
+        raise
     except Exception as exc:
         logger.exception("Ошибка при проверке объявления %s", item_id)
         raise HTTPException(
@@ -96,12 +102,13 @@ async def simple_predict(
     "/async_predict",
     status_code=status.HTTP_202_ACCEPTED,
     responses={
+        503: {"model": ErrorResponse, "description": "Сервис временно недоступен"},
         400: {"model": ValidationErrorResponse, "description": "Некорректный запрос"},
         404: {"model": ErrorResponse, "description": "Объявление не найдено"},
     },
 )
 async def async_predict(ad: AsyncPredictRequest, request: Request) -> ModerationAccepted:
-    async with request.app.state.db_pool.acquire() as connection, connection.transaction():
+    async with acquire(request.app.state.db_pool) as connection, connection.transaction():
         tasks = ModerationTasksRepository(connection, request.app.state.cache)
         task = await tasks.create(ad.item_id)
         if task is None:
@@ -117,6 +124,7 @@ async def async_predict(ad: AsyncPredictRequest, request: Request) -> Moderation
 @router.get(
     "/moderation_result/{task_id}",
     responses={
+        503: {"model": ErrorResponse, "description": "Сервис временно недоступен"},
         400: {"model": ValidationErrorResponse, "description": "Некорректный идентификатор"},
         404: {"model": ErrorResponse, "description": "Задача не найдена"},
     },
@@ -137,19 +145,12 @@ async def moderation_result(
     "/close",
     status_code=status.HTTP_204_NO_CONTENT,
     responses={
+        503: {"model": ErrorResponse, "description": "Сервис временно недоступен"},
         400: {"model": ValidationErrorResponse, "description": "Некорректный идентификатор"},
         404: {"model": ErrorResponse, "description": "Объявление не найдено"},
-        503: {"model": ErrorResponse, "description": "Кэш недоступен"},
     },
 )
 async def close(item_id: ItemId, request: Request) -> None:
-    try:
-        closed = await request.app.state.predictions.close(item_id)
-    except RedisError as exc:
-        logger.exception("Не удалось очистить кэш объявления %s", item_id)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Не удалось закрыть объявление. Повторите запрос позже",
-        ) from exc
+    closed = await request.app.state.predictions.close(item_id)
     if not closed:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено")

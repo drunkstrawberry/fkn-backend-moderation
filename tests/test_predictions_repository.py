@@ -14,14 +14,15 @@ pytestmark = pytest.mark.anyio
 def connection():
     db = MagicMock()
     db.fetchrow = AsyncMock()
-    db.execute = AsyncMock()
+    db.fetchval = AsyncMock(return_value=True)
     return db
 
 
 @pytest.fixture
 def repo(connection):
     pool = MagicMock()
-    pool.acquire.return_value.__aenter__.return_value = connection
+    pool.acquire = AsyncMock(return_value=connection)
+    pool.release = AsyncMock()
     return PredictionsRepository(pool, AsyncMock(spec=PredictionCache))
 
 
@@ -51,6 +52,8 @@ async def test_cache_miss_stores_result_from_database(repo, connection, result):
     repo.cache.get_task.assert_awaited_once_with(7)
     connection.fetchrow.assert_awaited_once_with(ANY, 7)
     repo.cache.set_task.assert_awaited_once_with(result)
+    repo.pool.acquire.assert_awaited_once_with(timeout=0.2)
+    repo.pool.release.assert_awaited_once_with(connection, timeout=2)
 
 
 async def test_missing_result_is_not_cached(repo, connection):
@@ -92,7 +95,7 @@ async def test_complete_invalidates_task(repo, connection):
     tasks = ModerationTasksRepository(connection, repo.cache)
     await tasks.complete(7, False)
 
-    connection.execute.assert_awaited_once_with(ANY, 7, False)
+    connection.fetchval.assert_awaited_once_with(ANY, 7, False)
     repo.cache.delete_task.assert_awaited_once_with(7)
 
 
@@ -100,7 +103,7 @@ async def test_failure_invalidates_task(repo, connection):
     tasks = ModerationTasksRepository(connection, repo.cache)
     await tasks.fail(7, 42, "Ошибка")
 
-    connection.execute.assert_awaited_once_with(ANY, 7, 42, "Ошибка")
+    connection.fetchval.assert_awaited_once_with(ANY, 7, 42, "Ошибка")
     repo.cache.delete_task.assert_awaited_once_with(7)
 
 

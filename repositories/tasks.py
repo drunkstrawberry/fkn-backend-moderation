@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from asyncpg import Connection, Record
@@ -20,6 +21,11 @@ class ModerationTasksRepository:
             item_id,
         )
 
+    async def is_processed(self, event_id: UUID) -> bool:
+        return await self.connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM processed_events WHERE event_id = $1)", event_id
+        )
+
     async def claim_event(self, event_id: UUID) -> bool:
         claimed = await self.connection.fetchval(
             """
@@ -31,42 +37,46 @@ class ModerationTasksRepository:
         )
         return claimed is not None
 
-    async def lock_pending(self, task_id: int, item_id: int) -> bool:
-        # Во время работы модели другие запросы могут читать pending.
-        # При UPDATE блокировка усилится до записи и сброса кэша.
+    async def is_pending(self, task_id: int, item_id: int) -> bool:
         pending = await self.connection.fetchval(
             """
             SELECT true FROM moderation_results
             WHERE id = $1 AND item_id = $2 AND status = 'pending'
-            FOR SHARE
             """,
             task_id,
             item_id,
         )
         return pending is not None
 
-    async def complete(self, task_id: int, is_violation: bool) -> None:
-        await self.connection.execute(
+    async def complete(self, task_id: int, is_violation: bool) -> bool:
+        # /close может удалить задачу за время работы модели.
+        saved = await self.connection.fetchval(
             """
             UPDATE moderation_results
             SET status = 'completed', is_violation = $2, processed_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status = 'pending'
+            RETURNING true
             """,
             task_id,
             is_violation,
         )
-        await self.cache.delete_task(task_id)
+        if saved:
+            await self.cache.delete_task(task_id)
+        return bool(saved)
 
-    async def fail(self, task_id: int, item_id: int | None, error: str) -> None:
-        await self.connection.execute(
+    async def fail(self, task_id: int, item_id: int | None, error: str) -> datetime | None:
+        created_at = await self.connection.fetchval(
             """
             UPDATE moderation_results
             SET status = 'failed', error_message = $3, processed_at = now()
             WHERE id = $1 AND status = 'pending'
                 AND ($2::bigint IS NULL OR item_id = $2)
+            RETURNING created_at
             """,
             task_id,
             item_id,
             error,
         )
-        await self.cache.delete_task(task_id)
+        if created_at is not None:
+            await self.cache.delete_task(task_id)
+        return created_at

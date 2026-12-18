@@ -6,9 +6,14 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from observability.metrics import POOL_LIMIT, POOL_USED
+from observability.middleware import PrometheusMiddleware
+from repositories.database import DatabaseUnavailable
 from repositories.predictions import PredictionsRepository
+from routers.health import router as health_router
 from routers.predict import router as predict_router
 from schemas import ValidationErrorResponse, ValidationIssue
+from services.moderation import ModelError, ModelTimeout
 from settings import database_url
 from storage.predictions import PredictionCache, redis_client
 
@@ -16,6 +21,8 @@ from storage.predictions import PredictionCache, redis_client
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with asyncpg.create_pool(database_url(), min_size=0) as pool, redis_client() as redis:
+        POOL_LIMIT.set(pool.get_max_size())
+        POOL_USED.set_function(lambda: pool.get_size() - pool.get_idle_size())
         app.state.db_pool = pool
         app.state.cache = PredictionCache(redis)
         app.state.predictions = PredictionsRepository(pool, app.state.cache)
@@ -23,7 +30,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Модерация объявлений", lifespan=lifespan)
+app.add_middleware(PrometheusMiddleware)
+app.include_router(health_router)
 app.include_router(predict_router)
+
+
+@app.exception_handler(ModelTimeout)
+async def model_timeout(_request: Request, _exc: ModelTimeout) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "Модель не ответила вовремя. Отправьте объявление через /async_predict"},
+        status_code=503,
+    )
+
+
+@app.exception_handler(ModelError)
+async def model_error(_request: Request, exc: ModelError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=500)
+
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable(_request: Request, _exc: DatabaseUnavailable) -> JSONResponse:
+    return JSONResponse({"detail": "База данных недоступна. Повторите запрос позже"}, status_code=503)
 
 
 @app.get("/")

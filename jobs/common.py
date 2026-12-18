@@ -7,8 +7,11 @@ import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaTimeoutError
 
+from repositories.database import DatabaseUnavailable
+
 RECONNECT_INTERVAL = 5
 TEMPORARY_DB_ERRORS = (
+    DatabaseUnavailable,
     OSError,
     asyncpg.PostgresConnectionError,
     asyncpg.CannotConnectNowError,
