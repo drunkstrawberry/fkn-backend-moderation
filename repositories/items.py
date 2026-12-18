@@ -34,7 +34,13 @@ class ItemsRepository:
             SELECT users.is_verified, items.images_qty
             FROM items
             JOIN users ON users.id = items.seller_id
-            WHERE items.id = $1
+            WHERE items.id = $1 AND NOT items.is_closed
+            FOR SHARE OF items
             """,
             item_id,
         )
+
+    async def is_closed(self, item_id: int) -> bool:
+        return await self.connection.fetchval(
+            "SELECT is_closed FROM items WHERE id = $1", item_id
+        ) is True

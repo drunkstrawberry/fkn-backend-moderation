@@ -6,15 +6,19 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from repositories.predictions import PredictionsRepository
 from routers.predict import router as predict_router
 from schemas import ValidationErrorResponse, ValidationIssue
 from settings import database_url
+from storage.predictions import PredictionCache, redis_client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with asyncpg.create_pool(database_url(), min_size=0) as pool:
+    async with asyncpg.create_pool(database_url(), min_size=0) as pool, redis_client() as redis:
         app.state.db_pool = pool
+        app.state.cache = PredictionCache(redis)
+        app.state.predictions = PredictionsRepository(pool, app.state.cache)
         yield
 
 

@@ -1,4 +1,5 @@
 from secrets import randbelow
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -6,7 +7,14 @@ from httpx import ASGITransport, AsyncClient
 from main import app
 from repositories.items import ItemsRepository
 from repositories.users import UsersRepository
-from services import audit
+from services import audit, moderation
+
+
+@pytest.fixture(autouse=True)
+def model_sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(moderation, "sleep", sleep)
+    return sleep
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +41,11 @@ async def pool():
 
 
 @pytest.fixture
+async def cache(pool):
+    return app.state.cache
+
+
+@pytest.fixture
 async def client(pool):
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -41,7 +54,7 @@ async def client(pool):
 
 
 @pytest.fixture
-async def stored_ad(pool, item_id, request):
+async def stored_ad(pool, cache, item_id, request):
     is_verified, images_qty = getattr(request, "param", (False, 0))
     seller_id = randbelow(2**63 - 1) + 1
     seller = {
@@ -62,7 +75,7 @@ async def stored_ad(pool, item_id, request):
         await ItemsRepository(connection).create(item_id=item_id, **item)
 
     try:
-        yield {"id": seller_id, **seller}, {"id": item_id, **item}
+        yield {"id": seller_id, **seller}, {"id": item_id, "is_closed": False, **item}
     finally:
         async with pool.acquire() as connection, connection.transaction():
             await connection.execute(
@@ -70,7 +83,10 @@ async def stored_ad(pool, item_id, request):
                 str(item_id),
             )
             await connection.execute("DELETE FROM outbox WHERE key = $1", str(item_id))
-            await connection.execute("DELETE FROM moderation_results WHERE item_id = $1", item_id)
+            tasks = await connection.fetch(
+                "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id
+            )
+            await cache.delete_item(item_id, [task["id"] for task in tasks])
             await connection.execute("DELETE FROM items WHERE id = $1", item_id)
             await connection.execute("DELETE FROM users WHERE id = $1", seller_id)
 

@@ -4,8 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, status
 from pydantic import BeforeValidator
+from redis.exceptions import RedisError
 
-from repositories.items import ItemsRepository
 from repositories.outbox import OutboxRepository
 from repositories.tasks import ModerationTasksRepository
 from schemas import (
@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
         500: {"model": ErrorResponse, "description": "Ошибка модерации"},
     },
 )
-def predict(ad: PredictRequest, background_tasks: BackgroundTasks) -> bool:
+async def predict(ad: PredictRequest, background_tasks: BackgroundTasks) -> bool:
     try:
-        is_violation = moderation.has_violation(ad.is_verified_seller, ad.images_qty)
+        is_violation = await moderation.has_violation(ad.is_verified_seller, ad.images_qty)
     except Exception as exc:
         logger.exception("Ошибка при проверке объявления")
         raise HTTPException(
@@ -53,6 +53,11 @@ def validate_id(value: str, *, field: str) -> str:
     return value
 
 
+ItemId = Annotated[
+    int, BeforeValidator(partial(validate_id, field="item_id")), Query(gt=0, le=MAX_ID)
+]
+
+
 @router.post(
     "/simple_predict",
     response_description="true при нарушении, false при его отсутствии",
@@ -64,17 +69,15 @@ def validate_id(value: str, *, field: str) -> str:
     },
 )
 async def simple_predict(
-    item_id: Annotated[
-        int, BeforeValidator(partial(validate_id, field="item_id")), Query(gt=0, le=MAX_ID)
-    ],
+    item_id: ItemId,
     request: Request,
     background_tasks: BackgroundTasks,
 ) -> bool:
     try:
-        async with request.app.state.db_pool.acquire() as connection:
-            data = await ItemsRepository(connection).get_prediction_data(item_id)
-        if data is not None:
-            is_violation = moderation.has_violation(data["is_verified"], data["images_qty"])
+        is_violation = await request.app.state.predictions.get_or_predict(
+            item_id, moderation.has_violation
+        )
+        if is_violation is not None:
             background_tasks.add_task(write_prediction, item_id, is_violation, "/simple_predict")
             return is_violation
     except Exception as exc:
@@ -99,7 +102,8 @@ async def simple_predict(
 )
 async def async_predict(ad: AsyncPredictRequest, request: Request) -> ModerationAccepted:
     async with request.app.state.db_pool.acquire() as connection, connection.transaction():
-        task = await ModerationTasksRepository(connection).create(ad.item_id)
+        tasks = ModerationTasksRepository(connection, request.app.state.cache)
+        task = await tasks.create(ad.item_id)
         if task is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено"
@@ -123,8 +127,29 @@ async def moderation_result(
     ],
     request: Request,
 ) -> ModerationResult:
-    async with request.app.state.db_pool.acquire() as connection:
-        task = await ModerationTasksRepository(connection).get(task_id)
+    task = await request.app.state.predictions.get_result(task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Задача не найдена")
-    return ModerationResult(**task)
+    return task
+
+
+@router.post(
+    "/close",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        400: {"model": ValidationErrorResponse, "description": "Некорректный идентификатор"},
+        404: {"model": ErrorResponse, "description": "Объявление не найдено"},
+        503: {"model": ErrorResponse, "description": "Кэш недоступен"},
+    },
+)
+async def close(item_id: ItemId, request: Request) -> None:
+    try:
+        closed = await request.app.state.predictions.close(item_id)
+    except RedisError as exc:
+        logger.exception("Не удалось очистить кэш объявления %s", item_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Не удалось закрыть объявление. Повторите запрос позже",
+        ) from exc
+    if not closed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено")

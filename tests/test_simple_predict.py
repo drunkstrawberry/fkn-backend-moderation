@@ -1,13 +1,14 @@
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from repositories.items import ItemsRepository
+from repositories.predictions import PredictionsRepository
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("stored_ad", "expected"),
@@ -21,6 +22,7 @@ async def test_simple_predict_uses_stored_features(client, item_id, stored_ad, e
     assert response.json() is expected
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_simple_predict_returns_404_for_missing_item(client, item_id):
     response = await client.post("/simple_predict", params={"item_id": item_id})
@@ -29,10 +31,12 @@ async def test_simple_predict_returns_404_for_missing_item(client, item_id):
     assert response.json() == {"detail": "Объявление не найдено"}
 
 
-@pytest.mark.anyio
-async def test_simple_predict_returns_500_when_lookup_fails(client, item_id):
-    with patch.object(ItemsRepository, "get_prediction_data", side_effect=RuntimeError):
-        response = await client.post("/simple_predict", params={"item_id": item_id})
+def test_simple_predict_returns_500_when_lookup_fails(monkeypatch):
+    repo = AsyncMock(spec=PredictionsRepository)
+    repo.get_or_predict.side_effect = RuntimeError
+    monkeypatch.setattr(app.state, "predictions", repo, raising=False)
+
+    response = TestClient(app).post("/simple_predict", params={"item_id": 1})
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Не удалось проверить объявление"}
@@ -51,14 +55,16 @@ async def test_simple_predict_returns_500_when_lookup_fails(client, item_id):
         {"item_id": 2**63},
     ],
 )
-def test_simple_predict_rejects_invalid_item_id(params):
-    response = TestClient(app).post("/simple_predict", params=params)
+@pytest.mark.parametrize("endpoint", ["/simple_predict", "/close"])
+def test_rejects_invalid_item_id(params, endpoint):
+    response = TestClient(app).post(endpoint, params=params)
 
     assert response.status_code == 400
     (error,) = response.json()["detail"]
     assert error["loc"] == ["query", "item_id"]
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_repositories_create_users_and_items(pool, stored_ad):
     seller, item = stored_ad
@@ -74,6 +80,7 @@ async def test_repositories_create_users_and_items(pool, stored_ad):
     assert dict(stored_item) == item
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_simple_predict_appends_audit_record(client, item_id, stored_ad, audit_log):
     response = await client.post("/simple_predict", params={"item_id": item_id})
@@ -85,6 +92,7 @@ async def test_simple_predict_appends_audit_record(client, item_id, stored_ad, a
     assert entry == {"item_id": item_id, "is_violation": True, "endpoint": "/simple_predict"}
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_audit_error_does_not_change_prediction(client, item_id, stored_ad, audit_log):
     audit_log.mkdir()

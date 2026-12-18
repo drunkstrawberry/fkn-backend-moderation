@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from repositories.outbox import OutboxRepository
 from settings import MODERATION_TOPIC
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_async_predict_saves_pending_task_and_event(task, pool, item_id):
     assert task == {"task_id": task["task_id"], "status": "pending"}
@@ -28,14 +30,16 @@ async def test_async_predict_saves_pending_task_and_event(task, pool, item_id):
     (event,) = events
     assert event["topic"] == MODERATION_TOPIC
     assert event["published_at"] is None
-    assert json.loads(event["payload"]) == {
+    payload = json.loads(event["payload"])
+    assert datetime.fromisoformat(payload.pop("created_at")) == result["created_at"]
+    assert payload == {
         "event_id": str(event["event_id"]),
         "task_id": task["task_id"],
         "item_id": item_id,
-        "created_at": result["created_at"].isoformat(),
     }
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_async_predict_returns_404_for_missing_ad(client, item_id):
     response = await client.post("/async_predict", json={"item_id": item_id})
@@ -49,6 +53,7 @@ def test_async_predict_validates_item_id(body):
     assert response.json()["detail"][0]["loc"] == ["body", "item_id"]
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status", "is_violation", "error"),
@@ -75,6 +80,7 @@ async def test_moderation_result_returns_stored_status(
     }
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_moderation_result_returns_404_for_missing_task(client, item_id):
     response = await client.get(f"/moderation_result/{item_id}")
@@ -88,6 +94,7 @@ def test_moderation_result_validates_task_id(task_id):
     assert response.json()["detail"][0]["loc"] == ["path", "task_id"]
 
 
+@pytest.mark.integration
 @pytest.mark.anyio
 async def test_outbox_insert_failure_rolls_back_task(client, pool, stored_ad, item_id):
     async def insert_invalid_event(self, *_):

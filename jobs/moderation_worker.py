@@ -10,6 +10,7 @@ import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import AwareDatetime, BaseModel
+from redis.exceptions import RedisError
 
 from jobs.common import (
     RECONNECT_INTERVAL,
@@ -23,6 +24,7 @@ from repositories.tasks import ModerationTasksRepository
 from schemas import MAX_ID, PositiveId
 from services.moderation import moderation
 from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC, database_url
+from storage.predictions import PredictionCache, redis_client
 
 MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
@@ -50,37 +52,45 @@ def backoff_delay(attempt: int) -> float:
     return min(BACKOFF_BASE * 2**attempt, BACKOFF_CAP) + random.uniform(0, BACKOFF_JITTER)
 
 
-async def handle_event(pool: asyncpg.Pool, event: ModerationEvent) -> None:
+async def handle_event(
+    pool: asyncpg.Pool, cache: PredictionCache, event: ModerationEvent
+) -> None:
     try:
         async with pool.acquire() as connection, connection.transaction():
-            tasks = ModerationTasksRepository(connection)
+            tasks = ModerationTasksRepository(connection, cache)
             if not await tasks.claim_event(event.event_id):
                 logger.info("Повтор события %s пропущен", event.event_id)
                 return
+            items = ItemsRepository(connection)
+            data = await items.get_prediction_data(event.item_id)
+            if data is None:
+                if await items.is_closed(event.item_id):
+                    # Событие успело попасть в очередь до /close.
+                    return
+                raise PermanentModerationError("Объявление не найдено")
             if not await tasks.lock_pending(event.task_id, event.item_id):
                 raise PermanentModerationError("Нет ожидающей задачи для этого объявления")
 
-            data = await ItemsRepository(connection).get_prediction_data(event.item_id)
-            if data is None:
-                raise PermanentModerationError("Объявление не найдено")
-            is_violation = moderation.has_violation(data["is_verified"], data["images_qty"])
+            is_violation = await moderation.has_violation(data["is_verified"], data["images_qty"])
             await tasks.complete(event.task_id, is_violation)
     except TEMPORARY_DB_ERRORS as error:
         raise TemporaryModerationError(str(error)) from error
 
 
 async def handle_with_retry(
-    pool: asyncpg.Pool, event: ModerationEvent
+    pool: asyncpg.Pool, cache: PredictionCache, event: ModerationEvent
 ) -> tuple[Exception | None, int]:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            await handle_event(pool, event)
+            await handle_event(pool, cache, event)
             return None, attempt + 1
         except TemporaryModerationError as error:
             if attempt + 1 == MAX_ATTEMPTS:
                 return error, MAX_ATTEMPTS
             logger.warning("Задача %s, попытка %s: %s", event.task_id, attempt + 1, error)
             await asyncio.sleep(backoff_delay(attempt))
+        except RedisError:
+            raise
         except Exception as error:
             return error, attempt + 1
 
@@ -120,7 +130,10 @@ async def send_to_dlq(
 
 
 async def process_message(
-    pool: asyncpg.Pool, producer: AIOKafkaProducer, message: ConsumerRecord
+    pool: asyncpg.Pool,
+    cache: PredictionCache,
+    producer: AIOKafkaProducer,
+    message: ConsumerRecord,
 ) -> None:
     event = None
     payload = None
@@ -130,7 +143,7 @@ async def process_message(
     except (TypeError, ValueError) as invalid:
         error, attempts = PermanentModerationError(f"Некорректное событие: {invalid}"), 1
     else:
-        error, attempts = await handle_with_retry(pool, event)
+        error, attempts = await handle_with_retry(pool, cache, event)
         if error is None:
             return
 
@@ -142,12 +155,12 @@ async def process_message(
     while True:
         try:
             async with pool.acquire() as connection, connection.transaction():
-                tasks = ModerationTasksRepository(connection)
+                tasks = ModerationTasksRepository(connection, cache)
                 if event is not None and not await tasks.claim_event(event.event_id):
                     logger.info("Повтор события %s пропущен", event.event_id)
                     return
-                await send_to_dlq(producer, message, error, attempts)
                 await tasks.fail(task_id, payload_id(payload, "item_id"), str(error))
+                await send_to_dlq(producer, message, error, attempts)
             break
         except TEMPORARY_DB_ERRORS as db_error:
             logger.warning("Не удалось сохранить статус задачи %s: %s", task_id, db_error)
@@ -156,16 +169,23 @@ async def process_message(
 
 
 async def consume(
-    pool: asyncpg.Pool, producer: AIOKafkaProducer, consumer: AIOKafkaConsumer
+    pool: asyncpg.Pool,
+    cache: PredictionCache,
+    producer: AIOKafkaProducer,
+    consumer: AIOKafkaConsumer,
 ) -> None:
     async for message in consumer:
-        await process_message(pool, producer, message)
+        await process_message(pool, cache, producer, message)
         partition = TopicPartition(message.topic, message.partition)
         await consumer.commit({partition: message.offset + 1})
 
 
 async def main() -> None:
-    async with asyncpg.create_pool(database_url(), min_size=0, timeout=5, command_timeout=15) as pool:
+    async with (
+        asyncpg.create_pool(database_url(), min_size=0, timeout=5, command_timeout=15) as pool,
+        redis_client() as redis,
+    ):
+        cache = PredictionCache(redis)
         while True:
             try:
                 async with kafka_producer() as producer:
@@ -179,10 +199,10 @@ async def main() -> None:
                     try:
                         await consumer.start()
                         logger.info("Воркер запущен")
-                        await consume(pool, producer, consumer)
+                        await consume(pool, cache, producer, consumer)
                     finally:
                         await consumer.stop()
-            except (KafkaError, *TEMPORARY_DB_ERRORS) as error:
+            except (KafkaError, RedisError, *TEMPORARY_DB_ERRORS) as error:
                 logger.warning("Ошибка воркера: %s. Повтор через %s с", error, RECONNECT_INTERVAL)
                 await asyncio.sleep(RECONNECT_INTERVAL)
 
