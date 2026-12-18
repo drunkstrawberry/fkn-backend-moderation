@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from aiokafka import TopicPartition
 from aiokafka.errors import KafkaConnectionError
+from prometheus_client import REGISTRY
 from redis.exceptions import RedisError
 
 from jobs import moderation_worker as worker
-from jobs.outbox_relay import publish_batch
+from jobs.outbox_relay import publish_batch, update_outbox_metrics
 from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
 
 pytestmark = pytest.mark.anyio
@@ -17,9 +18,12 @@ pytestmark = pytest.mark.anyio
 
 @pytest.fixture
 async def queued_event(task, pool, item_id):
-    row = await pool.fetchrow("SELECT event_id, payload FROM outbox WHERE key = $1", str(item_id))
+    row = await pool.fetchrow(
+        "SELECT event_id, payload, trace_id FROM outbox WHERE key = $1", str(item_id)
+    )
     return SimpleNamespace(
         topic=MODERATION_TOPIC, partition=1, offset=7, key=str(item_id).encode(),
+        headers=[("trace_id", row["trace_id"].encode())],
         value=row["payload"].encode(), event_id=row["event_id"], task_id=task["task_id"],
     )
 
@@ -48,6 +52,7 @@ async def test_relay_publishes_only_unpublished(pool, producer, client, queued_e
     assert await publish_batch(pool, producer) == 0
     producer.send_and_wait.assert_awaited_once_with(
         MODERATION_TOPIC, key=queued_event.key, value=queued_event.value,
+        headers=queued_event.headers,
     )
     assert await pool.fetchval(
         "SELECT published_at FROM outbox WHERE event_id = $1", queued_event.event_id
@@ -68,6 +73,9 @@ async def test_relay_keeps_unsent_event_when_kafka_fails(pool, producer, queued_
 
 @pytest.mark.integration
 async def test_worker_deduplicates_concurrent_delivery(pool, cache, producer, queued_event, monkeypatch):
+    completed = REGISTRY.get_sample_value("moderation_messages_total", {"status": "completed"})
+    duplicates = REGISTRY.get_sample_value("moderation_messages_total", {"status": "duplicate"})
+    durations = REGISTRY.get_sample_value("moderation_task_e2e_seconds_count")
     predict = AsyncMock(wraps=worker.moderation.has_violation)
     monkeypatch.setattr(worker.moderation, "has_violation", predict)
 
@@ -76,6 +84,11 @@ async def test_worker_deduplicates_concurrent_delivery(pool, cache, producer, qu
         worker.process_message(pool, cache, producer, queued_event),
     )
 
+    done = REGISTRY.get_sample_value("moderation_messages_total", {"status": "completed"})
+    assert done - completed == 1
+    repeated = REGISTRY.get_sample_value("moderation_messages_total", {"status": "duplicate"})
+    assert repeated - duplicates == 1
+    assert REGISTRY.get_sample_value("moderation_task_e2e_seconds_count") - durations == 1
     predict.assert_awaited_once_with(False, 0)
     producer.send_and_wait.assert_not_awaited()
     assert await pool.fetchval(
@@ -87,11 +100,13 @@ async def test_worker_deduplicates_concurrent_delivery(pool, cache, producer, qu
 async def test_worker_retries_temporary_error(
     pool, cache, producer, queued_event, retry_sleep, monkeypatch
 ):
+    before = REGISTRY.get_sample_value("moderation_retries_total")
     predict = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), False])
     monkeypatch.setattr(worker.moderation, "has_violation", predict)
 
     await worker.process_message(pool, cache, producer, queued_event)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - before == 2
     assert predict.await_count == 3
     assert retry_sleep.await_count == 2
     producer.send_and_wait.assert_not_awaited()
@@ -109,6 +124,8 @@ async def test_worker_retries_temporary_error(
 async def test_worker_sends_failed_job_to_dlq(
     pool, cache, producer, queued_event, retry_sleep, monkeypatch, item_id, error_type, attempts
 ):
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
     if attempts == 1:
         await pool.execute("DELETE FROM items WHERE id = $1", item_id)
     else:
@@ -123,12 +140,15 @@ async def test_worker_sends_failed_job_to_dlq(
     (topic,), kwargs = producer.send_and_wait.await_args
     entry = json.loads(kwargs["value"])
     assert topic == MODERATION_DLQ_TOPIC
+    assert kwargs["headers"] == queued_event.headers
     assert kwargs["key"] == queued_event.key
     assert entry["original"] == queued_event.value.decode()
     assert entry["error_type"] == error_type
     assert entry["attempts"] == attempts
     assert entry["source"] == {"topic": MODERATION_TOPIC, "partition": 1, "offset": 7}
     assert entry["failed_at"]
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
     assert retry_sleep.await_count == attempts - 1
     result = await pool.fetchrow(
         "SELECT status, error_message, processed_at FROM moderation_results WHERE id = $1",
@@ -232,6 +252,7 @@ async def test_pending_is_readable_while_model_runs(
     release = asyncio.Event()
 
     async def wait_for_model(_delay):
+        assert pool.get_idle_size() == pool.get_size()
         started.set()
         await release.wait()
 
@@ -247,13 +268,21 @@ async def test_pending_is_readable_while_model_runs(
 
 
 @pytest.mark.integration
-async def test_failed_invalidation_leaves_event_for_retry(pool, cache, producer, queued_event):
-    with patch.object(cache, "delete_task", side_effect=RedisError), pytest.raises(RedisError):
+async def test_worker_commits_during_redis_outage(pool, cache, producer, queued_event):
+    with patch.object(cache.redis, "delete", side_effect=RedisError):
         await worker.process_message(pool, cache, producer, queued_event)
 
     producer.send_and_wait.assert_not_awaited()
     query = "SELECT status FROM moderation_results WHERE id = $1"
-    assert await pool.fetchval(query, queued_event.task_id) == "pending"
-
-    await worker.process_message(pool, cache, producer, queued_event)
     assert await pool.fetchval(query, queued_event.task_id) == "completed"
+
+
+@pytest.mark.integration
+async def test_relay_reports_backlog(pool, producer, queued_event):
+    await update_outbox_metrics(pool)
+    before = REGISTRY.get_sample_value("outbox_unpublished")
+    assert REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds") > 0
+    await publish_batch(pool, producer)
+    await update_outbox_metrics(pool)
+    assert before - REGISTRY.get_sample_value("outbox_unpublished") == 1
+    assert REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds") == 0

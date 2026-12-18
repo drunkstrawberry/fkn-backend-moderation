@@ -7,8 +7,12 @@ import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaTimeoutError
 
+from observability.tracing import trace_id
+from repositories.database import DatabaseUnavailable
+
 RECONNECT_INTERVAL = 5
 TEMPORARY_DB_ERRORS = (
+    DatabaseUnavailable,
     OSError,
     asyncpg.PostgresConnectionError,
     asyncpg.CannotConnectNowError,
@@ -39,6 +43,9 @@ async def publish(
     producer: AIOKafkaProducer, topic: str, *, key: bytes | None, value: bytes
 ) -> None:
     try:
-        await asyncio.wait_for(producer.send_and_wait(topic, key=key, value=value), timeout=10)
+        headers = [("trace_id", trace_id.get().encode("ascii"))]
+        await asyncio.wait_for(
+            producer.send_and_wait(topic, key=key, value=value, headers=headers), timeout=10
+        )
     except TimeoutError as error:
         raise KafkaTimeoutError(f"Нет подтверждения публикации в {topic}") from error

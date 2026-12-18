@@ -89,6 +89,7 @@ async def test_simple_predict_appends_audit_record(client, item_id, stored_ad, a
     (line,) = audit_log.read_text().splitlines()
     entry = json.loads(line)
     assert entry.pop("timestamp")
+    assert entry.pop("trace_id") == response.headers["X-Request-ID"]
     assert entry == {"item_id": item_id, "is_violation": True, "endpoint": "/simple_predict"}
 
 

@@ -2,6 +2,7 @@ from collections.abc import Awaitable, Callable
 
 from asyncpg import Pool
 
+from repositories.database import acquire
 from repositories.items import ItemsRepository
 from schemas import ModerationResult
 from storage.predictions import PredictionCache
@@ -19,7 +20,7 @@ class PredictionsRepository:
 
         # Держим блокировку до записи в Redis, чтобы после UPDATE или DELETE
         # параллельный запрос не успел вернуть старое значение в кэш.
-        async with self.pool.acquire() as connection, connection.transaction():
+        async with acquire(self.pool) as connection, connection.transaction():
             row = await connection.fetchrow(
                 """
                 SELECT id AS task_id, status, is_violation, error_message
@@ -42,16 +43,26 @@ class PredictionsRepository:
         if cached is not None:
             return cached
 
-        async with self.pool.acquire() as connection, connection.transaction():
+        async with acquire(self.pool) as connection:
             data = await ItemsRepository(connection).get_prediction_data(item_id)
-            if data is None:
+        if data is None:
+            return None
+
+        result = await predict(data["is_verified"], data["images_qty"])
+
+        # За время расчёта объявление могли закрыть. Синхронизируем только
+        # короткую запись результата с /close, не удерживая соединение на модели.
+        async with acquire(self.pool) as connection, connection.transaction():
+            active = await connection.fetchval(
+                "SELECT true FROM items WHERE id = $1 AND NOT is_closed FOR SHARE", item_id
+            )
+            if not active:
                 return None
-            result = await predict(data["is_verified"], data["images_qty"])
             await self.cache.set_item(item_id, result)
-            return result
+        return result
 
     async def close(self, item_id: int) -> bool:
-        async with self.pool.acquire() as connection, connection.transaction():
+        async with acquire(self.pool) as connection, connection.transaction():
             closed = await connection.fetchval(
                 "UPDATE items SET is_closed = true WHERE id = $1 RETURNING id", item_id
             )

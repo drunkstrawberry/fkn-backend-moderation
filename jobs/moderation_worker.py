@@ -3,14 +3,16 @@ import base64
 import json
 import logging
 import random
+from asyncio import Lock
 from datetime import UTC, datetime
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import AwareDatetime, BaseModel
-from redis.exceptions import RedisError
+from prometheus_client import start_http_server
 
 from jobs.common import (
     RECONNECT_INTERVAL,
@@ -19,10 +21,13 @@ from jobs.common import (
     kafka_producer,
     publish,
 )
+from observability.metrics import DLQ, MESSAGES, RETRIES, TASK_E2E
+from observability.tracing import configure_logging, trace_context
+from repositories.database import acquire
 from repositories.items import ItemsRepository
 from repositories.tasks import ModerationTasksRepository
 from schemas import MAX_ID, PositiveId
-from services.moderation import moderation
+from services.moderation import ModelError, moderation
 from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC, database_url
 from storage.predictions import PredictionCache, redis_client
 
@@ -52,28 +57,44 @@ def backoff_delay(attempt: int) -> float:
     return min(BACKOFF_BASE * 2**attempt, BACKOFF_CAP) + random.uniform(0, BACKOFF_JITTER)
 
 
+# Внутри процесса одновременные повторы ждут один расчёт. Между процессами
+# уникальный event_id в БД защищает запись результата и дедупликацию.
+_event_locks: WeakValueDictionary[UUID, Lock] = WeakValueDictionary()
+
+
 async def handle_event(
     pool: asyncpg.Pool, cache: PredictionCache, event: ModerationEvent
 ) -> None:
     try:
-        async with pool.acquire() as connection, connection.transaction():
-            tasks = ModerationTasksRepository(connection, cache)
-            if not await tasks.claim_event(event.event_id):
-                logger.info("Повтор события %s пропущен", event.event_id)
-                return
-            items = ItemsRepository(connection)
-            data = await items.get_prediction_data(event.item_id)
-            if data is None:
-                if await items.is_closed(event.item_id):
-                    # Событие успело попасть в очередь до /close.
+        async with _event_locks.setdefault(event.event_id, Lock()):
+            async with acquire(pool) as connection:
+                tasks = ModerationTasksRepository(connection, cache)
+                if await tasks.is_processed(event.event_id):
+                    MESSAGES.labels("duplicate").inc()
                     return
-                raise PermanentModerationError("Объявление не найдено")
-            if not await tasks.lock_pending(event.task_id, event.item_id):
-                raise PermanentModerationError("Нет ожидающей задачи для этого объявления")
+                items = ItemsRepository(connection)
+                data = await items.get_prediction_data(event.item_id)
+                if data is None:
+                    if await items.is_closed(event.item_id):
+                        await tasks.claim_event(event.event_id)
+                        return
+                    raise PermanentModerationError("Объявление не найдено")
+                if not await tasks.is_pending(event.task_id, event.item_id):
+                    raise PermanentModerationError("Нет ожидающей задачи для этого объявления")
 
             is_violation = await moderation.has_violation(data["is_verified"], data["images_qty"])
-            await tasks.complete(event.task_id, is_violation)
-    except TEMPORARY_DB_ERRORS as error:
+
+            async with acquire(pool) as connection, connection.transaction():
+                tasks = ModerationTasksRepository(connection, cache)
+                if not await tasks.claim_event(event.event_id):
+                    MESSAGES.labels("duplicate").inc()
+                    return
+                saved = await tasks.complete(event.task_id, is_violation)
+            if saved:
+                logger.info("Задача %s завершена, событие %s", event.task_id, event.event_id)
+                MESSAGES.labels("completed").inc()
+                TASK_E2E.observe((datetime.now(UTC) - event.created_at).total_seconds())
+    except (ModelError, *TEMPORARY_DB_ERRORS) as error:
         raise TemporaryModerationError(str(error)) from error
 
 
@@ -89,8 +110,7 @@ async def handle_with_retry(
                 return error, MAX_ATTEMPTS
             logger.warning("Задача %s, попытка %s: %s", event.task_id, attempt + 1, error)
             await asyncio.sleep(backoff_delay(attempt))
-        except RedisError:
-            raise
+            RETRIES.inc()
         except Exception as error:
             return error, attempt + 1
 
@@ -127,9 +147,22 @@ async def send_to_dlq(
         producer, MODERATION_DLQ_TOPIC, key=message.key,
         value=json.dumps(entry, ensure_ascii=False).encode("utf-8"),
     )
+    DLQ.inc()
 
 
 async def process_message(
+    pool: asyncpg.Pool,
+    cache: PredictionCache,
+    producer: AIOKafkaProducer,
+    message: ConsumerRecord,
+) -> None:
+    headers = dict(message.headers or [])
+    raw_id = headers.get("trace_id") or b""
+    with trace_context(raw_id.decode("ascii", errors="replace")):
+        await process_in_context(pool, cache, producer, message)
+
+
+async def process_in_context(
     pool: asyncpg.Pool,
     cache: PredictionCache,
     producer: AIOKafkaProducer,
@@ -150,21 +183,25 @@ async def process_message(
     task_id = payload_id(payload, "task_id")
     if task_id is None:
         await send_to_dlq(producer, message, error, attempts)
+        MESSAGES.labels("failed").inc()
         return
 
     while True:
         try:
-            async with pool.acquire() as connection, connection.transaction():
+            async with acquire(pool) as connection, connection.transaction():
                 tasks = ModerationTasksRepository(connection, cache)
                 if event is not None and not await tasks.claim_event(event.event_id):
-                    logger.info("Повтор события %s пропущен", event.event_id)
+                    MESSAGES.labels("duplicate").inc()
                     return
-                await tasks.fail(task_id, payload_id(payload, "item_id"), str(error))
+                created_at = await tasks.fail(task_id, payload_id(payload, "item_id"), str(error))
                 await send_to_dlq(producer, message, error, attempts)
             break
         except TEMPORARY_DB_ERRORS as db_error:
             logger.warning("Не удалось сохранить статус задачи %s: %s", task_id, db_error)
             await asyncio.sleep(RECONNECT_INTERVAL)
+    MESSAGES.labels("failed").inc()
+    if created_at is not None:
+        TASK_E2E.observe((datetime.now(UTC) - created_at).total_seconds())
     logger.error("Задача %s отправлена в DLQ после %s попыток: %s", task_id, attempts, error)
 
 
@@ -181,6 +218,7 @@ async def consume(
 
 
 async def main() -> None:
+    start_http_server(8001)
     async with (
         asyncpg.create_pool(database_url(), min_size=0, timeout=5, command_timeout=15) as pool,
         redis_client() as redis,
@@ -202,13 +240,13 @@ async def main() -> None:
                         await consume(pool, cache, producer, consumer)
                     finally:
                         await consumer.stop()
-            except (KafkaError, RedisError, *TEMPORARY_DB_ERRORS) as error:
+            except (KafkaError, *TEMPORARY_DB_ERRORS) as error:
                 logger.warning("Ошибка воркера: %s. Повтор через %s с", error, RECONNECT_INTERVAL)
                 await asyncio.sleep(RECONNECT_INTERVAL)
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("worker")
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

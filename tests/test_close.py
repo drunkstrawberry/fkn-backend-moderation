@@ -44,10 +44,17 @@ async def test_close_missing_item(client, item_id):
 
 
 @pytest.mark.integration
-async def test_close_rolls_back_if_redis_cannot_delete(client, pool, cache, task, item_id):
-    with patch.object(cache, "delete_item", side_effect=RedisError):
+async def test_close_commits_if_redis_cannot_delete(client, pool, cache, task, item_id):
+    path = f"/moderation_result/{task['task_id']}"
+    assert (await client.get(path)).status_code == 200
+    assert (await client.post("/simple_predict", params={"item_id": item_id})).status_code == 200
+    with patch.object(cache.redis, "delete", side_effect=RedisError):
         response = await client.post("/close", params={"item_id": item_id})
 
-    assert response.status_code == 503
-    assert await pool.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is False
-    assert await pool.fetchval("SELECT 1 FROM moderation_results WHERE id = $1", task["task_id"])
+    assert response.status_code == 204
+    assert await pool.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is True
+    assert not await pool.fetchval("SELECT 1 FROM moderation_results WHERE id = $1", task["task_id"])
+    assert (await client.get(path)).status_code == 404
+    assert (await client.post("/simple_predict", params={"item_id": item_id})).status_code == 404
+    assert await cache.get_item(item_id) is None
+    assert await cache.get_task(task["task_id"]) is None

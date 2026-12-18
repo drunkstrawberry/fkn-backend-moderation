@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 
 from asyncpg import Connection, Record
 
+from observability.tracing import trace_id
 from settings import MODERATION_TOPIC
 
 
@@ -15,14 +16,14 @@ class OutboxRepository:
     ) -> None:
         await self.connection.execute(
             """
-            INSERT INTO outbox (event_id, topic, key, payload, created_at)
+            INSERT INTO outbox (event_id, topic, key, payload, created_at, trace_id)
             VALUES (
                 $1, $2, $3,
                 jsonb_build_object(
                     'event_id', $1::uuid, 'task_id', $4::bigint,
                     'item_id', $5::bigint, 'created_at', $6::timestamptz
                 ),
-                $6
+                $6, $7
             )
             """,
             uuid4(),
@@ -31,12 +32,13 @@ class OutboxRepository:
             task_id,
             item_id,
             created_at,
+            trace_id.get(),
         )
 
     async def lock_unpublished(self, limit: int) -> list[Record]:
         return await self.connection.fetch(
             """
-            SELECT event_id, topic, key, payload
+            SELECT event_id, topic, key, payload, trace_id
             FROM outbox
             WHERE published_at IS NULL
             ORDER BY created_at, event_id
