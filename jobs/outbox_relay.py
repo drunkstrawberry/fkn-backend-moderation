@@ -6,12 +6,12 @@ from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from prometheus_client import start_http_server
 
-from jobs.common import RECONNECT_INTERVAL, TEMPORARY_DB_ERRORS, kafka_producer, publish
+from clients.kafka import kafka_producer, publish
+from clients.postgres import TEMPORARY_DB_ERRORS, acquire, create_pool
 from observability.metrics import OLDEST_AGE, UNPUBLISHED
 from observability.tracing import configure_logging, trace_context
-from repositories.database import acquire
 from repositories.outbox import OutboxRepository
-from settings import database_url
+from settings import RECONNECT_INTERVAL, RELAY_METRICS_PORT
 
 BATCH_SIZE = 100
 POLL_INTERVAL = 1
@@ -38,10 +38,7 @@ async def publish_batch(pool: asyncpg.Pool, producer: AIOKafkaProducer) -> int:
 
 async def update_outbox_metrics(pool: asyncpg.Pool) -> None:
     async with acquire(pool) as connection:
-        count, age = await connection.fetchrow("""
-            SELECT count(*), coalesce(extract(epoch FROM now() - min(created_at)), 0)
-            FROM outbox WHERE published_at IS NULL
-        """)
+        count, age = await OutboxRepository(connection).backlog()
     UNPUBLISHED.set(count)
     OLDEST_AGE.set(age)
 
@@ -57,9 +54,9 @@ async def observe_outbox(pool: asyncpg.Pool) -> None:
 
 
 async def main() -> None:
-    start_http_server(8002)
+    start_http_server(RELAY_METRICS_PORT)
     async with (
-        asyncpg.create_pool(database_url(), min_size=0, timeout=5) as pool,
+        create_pool() as pool,
         asyncio.TaskGroup() as group,
     ):
         group.create_task(observe_outbox(pool))

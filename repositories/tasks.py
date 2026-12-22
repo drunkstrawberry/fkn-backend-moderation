@@ -15,7 +15,7 @@ class ModerationTasksRepository:
         return await self.connection.fetchrow(
             """
             INSERT INTO moderation_results (item_id)
-            SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE
+            SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR SHARE
             RETURNING id AS task_id, status, created_at
             """,
             item_id,

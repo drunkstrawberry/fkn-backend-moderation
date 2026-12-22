@@ -19,7 +19,7 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      - "5435:5432"
+      - "127.0.0.1:5435:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -48,7 +48,7 @@ services:
       - --advertise-kafka-addr
       - PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -65,22 +65,20 @@ services:
     environment:
       KAFKA_BROKERS: redpanda:29092
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
   prometheus:
-    image: prom/prometheus:v2.54.1
+    build: ./observability/prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --web.enable-lifecycle
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
-    volumes:
-      - ./observability/prometheus:/etc/prometheus:ro
     ports:
       - "127.0.0.1:9090:9090"
 
   grafana:
-    image: grafana/grafana:11.1.4
+    build: ./observability/grafana/provisioning
     depends_on:
       - prometheus
     environment:
@@ -88,20 +86,16 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/json/moderation.json
-    volumes:
-      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
       - "127.0.0.1:3000:3000"
 
   k6:
-    image: grafana/k6:0.54.0
+    build: ./load
     profiles: ["load"]
     extra_hosts:
       - "host.docker.internal:${HOST_GATEWAY:-host-gateway}"
     environment:
       BASE_URL: http://host.docker.internal:8000
-    volumes:
-      - ./load:/scripts:ro
 
 volumes:
   pg_data:

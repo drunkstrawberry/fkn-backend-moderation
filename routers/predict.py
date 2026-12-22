@@ -5,9 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, status
 from pydantic import BeforeValidator
 
-from repositories.database import DatabaseUnavailable, acquire
-from repositories.outbox import OutboxRepository
-from repositories.tasks import ModerationTasksRepository
+from clients.postgres import DatabaseUnavailable
 from schemas import (
     MAX_ID,
     AsyncPredictRequest,
@@ -20,6 +18,7 @@ from schemas import (
 from services.audit import write_prediction
 from services.bulkhead import ModelBusy, sync_predict
 from services.moderation import ModelError, ModelTimeout
+from services.submission import submit_moderation
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -109,18 +108,11 @@ async def simple_predict(
     },
 )
 async def async_predict(ad: AsyncPredictRequest, request: Request) -> ModerationAccepted:
-    async with acquire(request.app.state.db_pool) as connection, connection.transaction():
-        tasks = ModerationTasksRepository(connection, request.app.state.cache)
-        task = await tasks.create(ad.item_id)
-        if task is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено"
-            )
-        await OutboxRepository(connection).create_moderation_event(
-            task["task_id"], ad.item_id, task["created_at"]
-        )
-    logger.info("Задача %s сохранена вместе с событием outbox", task["task_id"])
-    return ModerationAccepted(task_id=task["task_id"], status=task["status"])
+    state = request.app.state
+    task = await submit_moderation(state.db_pool, state.cache, ad.item_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Объявление не найдено")
+    return task
 
 
 @router.get(

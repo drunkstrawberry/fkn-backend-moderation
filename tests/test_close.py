@@ -26,7 +26,7 @@ async def test_close_deletes_all_results_and_disables_prediction(
     response = await client.post("/close", params=params)
 
     assert response.status_code == 204
-    assert await pool.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    assert await pool.fetchval("SELECT is_closed FROM advertisements WHERE id = $1", item_id)
     assert not await pool.fetchval("SELECT 1 FROM moderation_results WHERE item_id = $1", item_id)
     assert await cache.get_item(item_id) is None
     for task_id in [completed, pending]:
@@ -52,7 +52,7 @@ async def test_close_commits_if_redis_cannot_delete(client, pool, cache, task, i
         response = await client.post("/close", params={"item_id": item_id})
 
     assert response.status_code == 204
-    assert await pool.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is True
+    assert await pool.fetchval("SELECT is_closed FROM advertisements WHERE id = $1", item_id) is True
     assert not await pool.fetchval("SELECT 1 FROM moderation_results WHERE id = $1", task["task_id"])
     assert (await client.get(path)).status_code == 404
     assert (await client.post("/simple_predict", params={"item_id": item_id})).status_code == 404

@@ -1,49 +1,101 @@
-# API модерации объявлений
+# Модерация объявлений
+
+FastAPI проверяет объявление сразу или ставит задачу в очередь. Если продавец
+не подтверждён и у объявления нет фотографий, сервис возвращает `is_violation=true`.
+Для повторных проверок по ID сервис использует Redis.
+
+**[Скринкаст · 1 мин 19 с, MP4](demo/moderation.mp4)** · [Тесты](#тесты) ·
+[Нагрузочное тестирование](#нагрузочное-тестирование) · [SLO](SLO.md) ·
+[Дашборд](observability/final-load.png) · [Сработавший алерт](observability/final-alert.png)
+
+В записи терминала и Grafana нет звуковой дорожки. В 00:00 API создаёт задачу,
+в 00:10 в Redpanda видно сообщение, в 00:18 по `trace_id` находятся логи трёх
+процессов и готовый результат. В 00:31 повторный запрос обслуживает Redis,
+в 00:47 видны метрики Prometheus, с 01:00 — дашборд во время двух прогонов k6.
 
 ## Запуск
 
-Проверено на Python 3.13. Нужны Docker Compose и запущенный Docker.
-Выполни команды из корня репозитория. Все команды для Python запускай в `.venv`.
-
-Для Colima проверь, что каталог репозитория доступен внутри виртуальной машины.
-Если общие папки отключены, для отдельного стенда из корня проекта можно запустить
-`colima start --profile moderation --mount "$PWD"`.
-Если `host-gateway` ведёт на виртуальную машину, перед запуском Docker Compose
-задай адрес хоста через `export HOST_GATEWAY=$(colima ssh -- getent hosts host.lima.internal | awk 'NR==1 {print $1}')`.
-Для именованного профиля добавь `--profile moderation` после `colima ssh`.
-На тестовом стенде это был `192.168.5.2`.
+Нужны Python 3.13 и Docker Compose. Работай из корня ветки `codex/final-project`.
 
 ```bash
+git clone --branch codex/final-project https://github.com/drunkstrawberry/fkn-backend-moderation.git
+cd fkn-backend-moderation
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 python -m pip install --no-deps -r requirements-migrations.txt
-docker compose up -d --wait
-./docker/redpanda/create_topics.sh
-pgmigrate -d db -t latest migrate
 ```
 
-Запусти каждый процесс в отдельном терминале с активированной `.venv`.
+Для Colima на macOS перед запуском контейнеров задай адрес хоста
+`export HOST_GATEWAY=$(colima ssh -- getent hosts host.lima.internal | awk 'NR==1 {print $1}')`.
+На Docker Desktop и Linux по умолчанию используется `host-gateway`.
 
-| Процесс | Команда |
-| --- | --- |
-| API | `fastapi dev --host 0.0.0.0` |
-| Outbox relay | `python -m jobs.outbox_relay` |
-| Воркер модерации | `python -m jobs.moderation_worker` |
+```bash
+docker compose up -d --build --wait
+./docker/redpanda/create_topics.sh
+pgmigrate -d db -t latest migrate
+python -m scripts.seed
+mkdir -p logs
+```
 
-В `requirements-migrations.txt` уже перечислены зависимости `yandex-pgmigrate`.
-Флаг `--no-deps` позволяет использовать `psycopg2-binary` без сборки `psycopg2`.
-По умолчанию приложение подключается к базе `hw` на `localhost:5435`.
-Для другого подключения укажи `DATABASE_URL` и обнови `conn` в `db/migrations.yml`.
+Compose запускает PostgreSQL, Redis, Redpanda, Redpanda Console, Prometheus и Grafana.
+Конфиги мониторинга и скрипты k6 копируются в образы при сборке, общие папки
+с виртуальной машиной не нужны. После изменения конфигов повтори `up` с `--build`.
+Для остановки окружения с сохранением томов PostgreSQL и Redpanda выполни `docker compose down`.
 
-API и воркер используют один Redis. Адрес по умолчанию — `redis://localhost:6379/0`,
-переопределить его можно через `REDIS_URL`.
+Миграции используют `yandex-pgmigrate`. Для запуска без компилятора в
+`requirements-migrations.txt` указан `psycopg2-binary`. Он предоставляет импорт
+`psycopg2`. Из-за различия имён дистрибутивов `pip check` сообщает о зависимости
+`yandex-pgmigrate` от `psycopg2`. Установка через `--no-deps` и применение миграций
+проверены на чистой БД и при обновлении с V4. Для другой БД укажи `DATABASE_URL`
+и выполни `pgmigrate -d db -c "$DATABASE_URL" -t latest migrate`.
 
-Адрес брокера по умолчанию — `localhost:9092`. Его можно изменить через
-`KAFKA_BOOTSTRAP_SERVERS`. Redpanda Console доступна на `http://localhost:8080`.
+### Процессы
 
-OpenAPI доступна по адресу `http://127.0.0.1:8000/docs`. `GET /` возвращает
-`{"message": "Hello World"}`.
+В каждом из трёх терминалов выполни `source .venv/bin/activate`. В примере задержка
+модели ограничена 50–300 мс для воспроизводимой демонстрации. Параметры по
+умолчанию перечислены [ниже](#метрики-и-доступность).
+
+```bash
+# API
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 uvicorn main:app --host 0.0.0.0 --port 8000 2>logs/api.log
+```
+
+```bash
+# Relay
+python -m jobs.outbox_relay 2>logs/relay.log
+```
+
+```bash
+# Воркер
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker 2>logs/worker.log
+```
+
+[OpenAPI](http://127.0.0.1:8000/docs) · [Redpanda Console](http://127.0.0.1:8080) ·
+[Prometheus](http://127.0.0.1:9090/targets) · [Grafana](http://127.0.0.1:3000)
+
+```bash
+curl -sS http://127.0.0.1:8000/health/ready
+curl -sS -X POST 'http://127.0.0.1:8000/simple_predict?item_id=1000004'
+```
+
+При готовых зависимостях ответы будут `{"status":"ok"}` и `true`.
+Демонстрационные ID 1000001–1001000 использует k6. Для проверки закрытия ниже
+создаётся отдельное объявление 42.
+
+### Архитектура
+
+- [Роутеры](routers/) валидируют HTTP-запросы через [схемы](schemas.py) и формируют ответы.
+- [Сервисы](services/) проверяют правила, ограничивают параллелизм, создают задачу вместе с событием и пишут аудит.
+- [Репозитории](repositories/) работают с PostgreSQL и управляют кэшированием через [Redis storage](storage/predictions.py).
+- [Клиенты](clients/) открывают и закрывают подключения к PostgreSQL, Redis и Kafka.
+- [Фоновые процессы](jobs/) выполняют публикацию, модерацию, мониторинг очереди и очистку.
+- [Миграции](db/migrations/) создают `users`, `advertisements`, `moderation_results`, `outbox` и `processed_events`.
+  V5 переименовывает таблицу `items` с сохранением данных. Старое имя доступно как обновляемое представление.
+- [Настройки](settings.py) читают переменные окружения при запуске. По умолчанию
+  `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5435/hw`,
+  `REDIS_URL=redis://127.0.0.1:6379/0` и `KAFKA_BOOTSTRAP_SERVERS=localhost:9092`.
+  У API и воркера должны совпадать БД и номер базы Redis.
 
 ## POST /predict
 
@@ -72,15 +124,15 @@ curl http://127.0.0.1:8000/predict \
 
 Передай положительный целочисленный `item_id` как query-параметр. Репозиторий ищет
 ответ в Redis. При промахе он читает статус продавца и количество изображений из
-`items` и `users`, вызывает модель и сохраняет ответ на 5 минут.
+`advertisements` и `users`, вызывает модель и сохраняет ответ на 5 минут.
 
-Для проверки на пустой базе после миграции добавь продавца и его объявление.
+Для проверки один раз добавь продавца и объявление со свободными ID 1 и 42.
 
 ```bash
 docker compose exec -T postgres psql -U postgres -d hw <<'SQL'
 INSERT INTO users (id, first_name, last_name, is_verified, violations_qty)
 VALUES (1, 'Иван', 'Иванов', false, 0);
-INSERT INTO items (id, seller_id, name, description, category, images_qty)
+INSERT INTO advertisements (id, seller_id, name, description, category, images_qty)
 VALUES (42, 1, 'Велосипед', 'В хорошем состоянии', 3, 0);
 SQL
 for i in 1 2; do
@@ -120,13 +172,38 @@ API сохраняет задачу и событие одной транзак�
 `completed` и `failed` или на 5 секунд для `pending`. При смене статуса воркер
 сразу удаляет старый ключ. При ошибке чтения Redis сервис обращается к PostgreSQL.
 
+### Несколько воркеров и остановка
+
+Топик `moderation.requests` разбит на три партиции. Продюсер задаёт ключ
+`item_id`. В группе `KAFKA_GROUP_ID=moderation-worker` одновременно могут читать
+сообщения до трёх воркеров. Чтобы запустить второй процесс на том же хосте,
+выдели другой порт для метрик.
+
+```bash
+WORKER_METRICS_PORT=8003 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker 2>logs/worker2.log
+```
+
+Проверить распределение партиций и отставание можно командой
+`docker compose exec -T redpanda rpk group describe moderation-worker`.
+Для сбора метрик второго процесса добавь `host.docker.internal:8003` в список
+`targets` для `worker` в [конфигурации Prometheus](observability/prometheus/prometheus.yml)
+и выполни `docker compose up -d --build prometheus`. Порт relay задаёт `RELAY_METRICS_PORT`.
+Имена топиков можно изменить через `MODERATION_TOPIC` и `MODERATION_DLQ_TOPIC`
+до создания топиков и запуска всех процессов.
+
+После `SIGTERM` или `Ctrl+C` воркер завершает текущее сообщение, подтверждает
+смещение и выходит из группы. При ошибке транзакции или публикации в DLQ
+смещение остаётся неподтверждённым. 22 декабря на отдельном топике два воркера
+получили 12 задач. Второй получил `SIGTERM` во время расчёта и успел завершить
+вторую задачу. Первый обработал остальные 10. У всех трёх партиций итоговый `lag=0`.
+
 ## POST /close
 
 ```bash
 curl -i -X POST 'http://127.0.0.1:8000/close?item_id=42'
 ```
 
-Метод ставит `items.is_closed = true`, удаляет все задачи объявления из
+Метод ставит `advertisements.is_closed = true`, удаляет все задачи объявления из
 `moderation_results` и очищает кэш по объявлению и его задачам. Успех и повторное
 закрытие возвращают `204`, неверный идентификатор — `400`, неизвестное объявление — `404`.
 При недоступности Redis закрытие сохраняется в PostgreSQL. Процесс запоминает ключи
@@ -143,12 +220,32 @@ curl -i -X POST 'http://127.0.0.1:8000/close?item_id=42'
 после ответа, аудит-запись может потеряться. Задачи модерации сохраняются в
 PostgreSQL до ответа, чтобы пережить перезапуск API и недоступность Kafka.
 
-Монитор запускается командой `python -m jobs.moderation_monitor`. Для запуска
-раз в пять минут добавь строку из `jobs/crontab.example` через `crontab -e`, заменив
-путь на абсолютный путь к репозиторию. Метрики и ошибки подключения дописываются в
-`logs/moderation_monitor.log`. Возраст самой старой задачи или записи равен
-`null`, если очередь пуста. Флаг `alert` включается, когда самой старой ожидающей
-задаче больше 600 секунд.
+### Cron
+
+Запуск вручную из корня репозитория в активированной `.venv`
+
+```bash
+python -m jobs.moderation_monitor
+python -m jobs.cleanup
+tail -n 1 logs/moderation_monitor.log
+tail -n 1 logs/cleanup.log
+```
+
+Для автоматического запуска скопируй обе строки расписания из
+[jobs/crontab.example](jobs/crontab.example) в `crontab -e`. Замени путь
+на абсолютный путь к проекту. Время определяется часовым поясом хоста.
+
+| Запуск | Действие |
+| --- | --- |
+| Каждые 5 минут | Монитор считает ожидающие и зависшие задачи, неопубликованные события, максимальный возраст ожидания и ошибки за час. `alert=true` означает, что задача или событие ждёт больше 10 минут. |
+| Ежедневно в 03:15 | Очистка удаляет события через 7 дней после публикации. Ключи дедупликации удаляются через 30 дней, только если связанного события уже нет в outbox. |
+
+Для каждой задачи PostgreSQL выдаёт отдельную транзакционную блокировку
+`pg_try_advisory_xact_lock`. Второй экземпляр на любой машине с общей БД получает
+`skipped=true` и выходит. Блокировка снимается при коммите или откате. Неотправленные
+события сохраняются независимо от возраста. Если допускается повторное чтение
+Kafka старше 30 дней, увеличь срок хранения `processed_events` в [настройках очистки](repositories/maintenance.py).
+При ошибке процесс пишет JSON с `ok=false` и возвращает ненулевой код.
 
 ## Метрики и доступность
 
@@ -174,6 +271,7 @@ PostgreSQL и Redis. Проверки и запросы метрик исклю�
 | `MODEL_TIMEOUT_S` | 3 | Сколько ждать модель, с |
 | `MODEL_MAX_CONCURRENCY` | 64 | Число одновременных вызовов модели в API, 0 отключает лимит |
 | `MODEL_QUEUE_TIMEOUT_S` | 0.05 | Сколько ждать свободный слот, с |
+| `POOL_TIMEOUT_S` | 0.2 | Сколько ждать соединение PostgreSQL, с |
 
 Параметры читаются при запуске API и воркера. На стандартных настройках
 сохранился диапазон задержки ДЗ5. Новый таймаут обрывает расчёты дольше 3 с.
@@ -190,7 +288,7 @@ PostgreSQL и Redis. Проверки и запросы метрик исклю�
 По закону Литтла при 100 промахах в секунду и среднем ожидании модели 175 мс
 одна задержка заняла бы в среднем 17,5 соединения при размере пула 10.
 
-Проверки на локальном стенде прошли без перезапуска API.
+Проверки отказов зависимостей на локальном стенде ДЗ6 прошли без перезапуска API.
 
 * После `docker compose stop redis` готовность вернула `200` и
   `{"status":"degraded","dependency":"redis"}`, а `/simple_predict` — `200`.
@@ -202,8 +300,12 @@ PostgreSQL и Redis. Проверки и запросы метрик исклю�
 
 ## Нагрузочное тестирование
 
-Используй отдельный тестовый стенд. Для прогонов запусти API одной командой
-вместо режима разработки, оставив в других терминалах воркер и relay.
+Используй отдельный тестовый стенд. В терминале для k6 собери образ
+`docker compose --profile load build k6`. Повтори сборку после изменения сценариев.
+В Colima задай здесь тот же `HOST_GATEWAY`, что и при запуске Compose.
+
+Для повторения серии ДЗ6 перезапусти API без ограничения модели.
+В других терминалах оставь воркер и relay.
 
 ```bash
 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0 MODEL_MAX_CONCURRENCY=0 uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
@@ -219,14 +321,14 @@ python -m scripts.seed
 docker compose run --rm k6 run -e RATE=100 -e DURATION=35s /scripts/k6.js
 ```
 
-Для холодного прогона перед командой k6 выполни
-`docker compose exec -T redis redis-cli FLUSHALL` **только в отдельном тестовом Redis**.
-Команда удаляет все ключи во всех базах этого экземпляра. Для тёплого прогона
-сразу повтори k6 без очистки. В первой серии RATE шёл в порядке
+Холодную серию начинай с пустой базы Redis. Например, укажи для API и воркера
+`REDIS_URL=redis://127.0.0.1:6379/2`, предварительно убедившись, что
+`docker compose exec -T redis redis-cli -n 2 DBSIZE` вернул 0.
+Для тёплого прогона сразу повтори k6 без очистки. В первой серии RATE шёл в порядке
 100, 100, 450, 1000, 2200, 3800. Во второй после очистки и прогрева при
 650 RPS в течение 18 с проверялись 3000 и 3400. Пауза между запусками — около 10 с.
 
-### Результаты
+### Серия ДЗ6 от 18 декабря без лимита модели
 
 Один процесс Uvicorn на macOS, Docker в Colima с 2 vCPU и 2 ГБ памяти.
 Основные ступени длились по 35 секунд. Фактический RPS, перцентили, доля ошибок
@@ -269,6 +371,47 @@ RATE 3000 и 3400. При 3400 за 400 мс успели 97,79% ответов 
 [Весь дашборд во время прогона RATE 3800](observability/dashboard.png).
 Верхние карточки SLO учитывают всю доступную историю окна, включая эксперимент со сбоями.
 
+### Финальная версия от 22 декабря с лимитом 64
+
+Повторный тест `/simple_predict` на одном процессе API. Для воспроизведения
+начни с пустой базы Redis, задай `MODEL_MAX_CONCURRENCY=64` вместо 0
+и запусти серию из другого терминала. Каждая ступень длится 25 секунд.
+
+```bash
+for rate in 100 100 1000 2200 3400; do
+  docker compose run --rm -T k6 run -e RATE="$rate" -e DURATION=25s /scripts/k6.js
+  sleep 5
+done
+```
+
+| Задано RPS | Факт RPS | p50, мс | p95, мс | p99, мс | Ошибки HTTP | Попадания | Пропуски k6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100, холодный | 99,83 | 2,10 | 272,53 | 297,14 | 0% | 62,76% | 0 |
+| 100, повтор | 100,03 | 1,35 | 3,87 | 237,28 | 0% | 96,92% | 0 |
+| 1000 | 999,98 | 0,71 | 1,26 | 4,52 | 0% | 99,97% | 0 |
+| 2200 | 2199,90 | 0,59 | 60,29 | 88,60 | 0% | 100% | 0 |
+| 3400 | 2809,66 | 600,15 | 876,87 | 909,63 | 0% | 100% | 13 676 |
+
+[Результаты k6 и разности счётчиков API](load/final-results.csv) ·
+[Скриншот Grafana за всю серию](observability/final-load.png)
+
+Всего отправлено 156 326 запросов, `model_rejected_total` не увеличился.
+Доля попаданий рассчитана как `hit / (hit + miss)`. В последнем прогоне
+два чтения Redis завершились ошибкой, оба запроса обслужены через PostgreSQL.
+Ошибки Redis в знаменатель доли попаданий не входят.
+
+При 2200 RPS пройдены все пороги. При заданных 3400 RPS за 400 мс ответили
+20 689 из 71 325 запросов (29,0%). k6 вернул код 99 из-за задержки и пропусков.
+На пике в API было 1993 запроса в работе, CPU процесса достиг 1,25 ядра.
+При опросах раз в 5 секунд пул и модель оставались свободны, таймаутов пула
+не было. Очередь росла при обработке HTTP и обращениях к кэшу, а генератор
+упёрся в предел 2000 виртуальных пользователей. Эти замеры не позволяют
+разделить вклад сети и самого API.
+
+Для скринкаста отдельно запускались две ступени по 35 секунд при 100 RPS,
+параллельно создавались асинхронные задачи. Суммарно 7001 синхронный запрос
+прошёл без ошибок и пропущенных стартов. Время p99 составило 297,67 и 30 мс.
+
 ## SLO и алерт
 
 [Цели, запросы PromQL и расчёт бюджета](SLO.md). Для `/simple_predict` за 30 дней
@@ -276,24 +419,29 @@ RATE 3000 и 3400. При 3400 за 400 мс успели 97,79% ответов 
 В k6 дополнительно проверяется отсутствие пропусков и доля HTTP-ошибок.
 При нарушении порогов k6 завершает работу с кодом 99.
 
-Для проверки [алерта](observability/prometheus/alerts.yml) на отдельном стенде
-с пустым кэшем перезапусти API, затем запусти k6 в другом терминале.
+Для проверки [алерта](observability/prometheus/alerts.yml) используй пустой кэш
+и отдельный Prometheus без накопленной истории. Перезапусти API с вероятностью
+отказа 20%, затем запусти k6 в другом терминале.
 
 ```bash
 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 MODEL_MAX_CONCURRENCY=0 uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
-docker compose run --rm k6 run -e RATE=6 -e DURATION=2m30s /scripts/k6.js
+docker compose run --rm k6 run -e RATE=6 -e DURATION=105s /scripts/k6.js
 ```
 
-На новом стенде проверка выполнялась до основной серии. Было 114 ошибок
-на 901 запрос (12,65%). Модель падает только при промахе кэша. В обоих
-окнах доля 5xx превысила 7,2% дольше минуты. В [Prometheus](http://localhost:9090/alerts)
-алерт перешёл из pending в firing. На старте часовое окно содержит только
-накопленные данные. При большом объёме успешных запросов за последний час
-короткой проверки может не хватить для пересечения порога.
+22 декабря при 6 RPS за 105 секунд k6 зарегистрировал 99 ошибок на 631 запрос
+и ноль пропущенных стартов. Код завершения 99 ожидаем при нарушении порогов.
+Ошибки модели возникают только при промахе кэша. В 14:54:08 UTC алерт перешёл
+в `pending`, спустя минуту — в `firing`. При проверке через API Prometheus
+значение правила составляло 16,88% при пороге 7,2%. Оба окна использовали
+только доступные с момента запуска данные. На стенде с историей успешных
+запросов короткого прогона может не хватить для превышения часового порога.
 
-![Алерт SimplePredictErrorBudgetBurn в состоянии firing](observability/alert.png)
+![Алерт SimplePredictErrorBudgetBurn в состоянии firing](observability/final-alert.png)
 
-## Бонус 1. Ограничение параллельных вызовов модели
+После проверки верни `MODEL_FAILURE_RATE=0` и перезапусти API.
+[Скриншот первого срабатывания в ДЗ6](observability/alert.png).
+
+## Ограничение параллельных вызовов модели
 
 У одного процесса API общий `asyncio.Semaphore` для `/predict` и промахов
 `/simple_predict`. Попадания в Redis и фоновый воркер слоты не занимают.
@@ -329,7 +477,7 @@ docker compose run --rm k6 run -e RATE=3800 -e SECONDS=20 /scripts/bulkhead.js
 
 ### Результаты четырёх прогонов
 
-В таблице показаны только 20 с перегрузки. p99 рассчитан по ответам `200`
+В таблице показаны 20 с перегрузки в каждом из четырёх прогонов 18 декабря. p99 рассчитан по ответам `200`
 из `stress_ok_ms`. Доля ошибок — число запросов с ответом, отличным от `200`,
 или сетевой ошибкой, делённое на число начатых запросов. Пропущенные старты
 в этот знаменатель не входят.
@@ -340,6 +488,11 @@ docker compose run --rm k6 run -e RATE=3800 -e SECONDS=20 /scripts/bulkhead.js
 | 2 | 64 | 76 001 | 6945 | 388 | 90,86% | 68 795 | 261 | 0 |
 | 3 | 64 | 76 001 | 6067 | 447 | 92,02% | 69 934 | 0 | 0 |
 | 4 | без лимита | 48 480 | 48 188 | 2144 | 0,60% | 0 | 292 | 27 521 |
+
+При средней задержке 0,175 с и 64 слотах оценка пропускной способности
+модели — `64 / 0,175 ≈ 366` вызовов/с. При 3800 запросах/с без кэша
+ожидаемая доля отказов составляет около 90,4%. Эта оценка относится к
+`/predict` в режиме перегрузки. У `/simple_predict` попадания в Redis обходят модель.
 
 При лимите 64 успешные запросы завершались быстрее, но их число резко
 сократилось. На такой нагрузке API отклонял около девяти из десяти
@@ -364,7 +517,7 @@ docker compose run --rm k6 run -e RATE=3800 -e SECONDS=20 /scripts/bulkhead.js
 прогонах были клиентские таймауты и на начальной ступени (11 и 5 соответственно).
 Двух повторов недостаточно для вывода о гарантированном времени восстановления.
 
-## Бонус 2. Сквозной trace_id
+## Сквозной trace_id
 
 API принимает `X-Request-ID` и возвращает его в ответе. Если заголовок пуст,
 длиннее 128 символов или содержит непечатные либо не-ASCII символы, API создаёт
@@ -377,55 +530,77 @@ Relay добавляет его в Kafka-заголовок `trace_id`. Ворк
 Логи записываются в stderr в формате JSON. Служебные записи вне запроса получают
 `trace_id="-"`. В метрики идентификатор не попадает.
 
-После миграций и `python -m scripts.seed` создай папку `mkdir -p logs`.
-Запусти по одной команде в трёх терминалах вместо уже работающих процессов.
+Запусти процессы по инструкции [выше](#процессы). Логи трёх процессов пишутся
+в разные файлы в `logs/`. Перенаправление `2>` при новом запуске очищает файл.
 
-```bash
-uvicorn main:app --host 0.0.0.0 2>logs/api.log
-python -m jobs.outbox_relay 2>logs/relay.log
-MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker 2>logs/worker.log
-```
-
-Контрольный запрос и поиск по его идентификатору после обработки задачи
+В скринкасте использован следующий запрос. Выполни `grep` после обработки задачи.
 
 ```bash
 curl -i http://127.0.0.1:8000/async_predict \
   -H 'Content-Type: application/json' \
-  -H 'X-Request-ID: hw6-trace-example' \
-  -d '{"item_id":1000003}'
+  -H 'X-Request-ID: final-demo-44' \
+  -d '{"item_id":1000004}'
 
-grep -h 'hw6-trace-example' logs/api.log logs/relay.log logs/worker.log
+grep -h 'final-demo-44' logs/api.log logs/relay.log logs/worker.log
 ```
 
-В проверочном прогоне API вернул `202`, заголовок `X-Request-ID: hw6-trace-example`
-и тело `{"task_id":31,"status":"pending"}`. Запрос `GET /moderation_result/31`
-после обработки вернул `completed` и `is_violation=false`. Ниже по одной строке
+В проверочном прогоне API вернул `202`, заголовок `X-Request-ID: final-demo-44`
+и тело `{"task_id":44,"status":"pending"}`. Запрос `GET /moderation_result/44`
+после обработки вернул `completed` и `is_violation=true`. Ниже по одной строке
 из каждого процесса для этой задачи.
 
 ```jsonl
-{"time": "2026-12-18T01:29:12.069+00:00", "process": "api", "level": "INFO", "trace_id": "hw6-trace-example", "message": "Задача 31 сохранена вместе с событием outbox"}
-{"time": "2026-12-18T01:29:12.778+00:00", "process": "relay", "level": "INFO", "trace_id": "hw6-trace-example", "message": "Событие 51208d00-0ae4-4629-8ca7-971e0cfa624f отправлено в moderation.requests"}
-{"time": "2026-12-18T01:29:12.925+00:00", "process": "worker", "level": "INFO", "trace_id": "hw6-trace-example", "message": "Задача 31 завершена, событие 51208d00-0ae4-4629-8ca7-971e0cfa624f"}
+{"time": "2026-12-22T14:44:58.885+00:00", "process": "api", "level": "INFO", "trace_id": "final-demo-44", "message": "Задача 44 сохранена вместе с событием outbox"}
+{"time": "2026-12-22T14:44:58.967+00:00", "process": "relay", "level": "INFO", "trace_id": "final-demo-44", "message": "Событие 9c68bfd8-5903-4a9c-99b2-556dad17fb67 отправлено в moderation.requests"}
+{"time": "2026-12-22T14:44:59.115+00:00", "process": "worker", "level": "INFO", "trace_id": "final-demo-44", "message": "Задача 44 завершена, событие 9c68bfd8-5903-4a9c-99b2-556dad17fb67"}
 ```
+
+В Redpanda можно проверить заголовок Kafka без участия в группе воркера.
+На отдельном стенде начни чтение перед новым запросом `/async_predict`.
+
+```bash
+docker compose exec -T redpanda rpk topic consume moderation.requests -o end -n 1 -f '%h{%k=%v } %v\n'
+```
+
+В записи на 00:10 видны `trace_id=final-demo-44`, `task_id=44` и тот же
+`event_id`, что в логах relay и воркера. При повторном запуске выданные ID будут другими.
 
 ## Тесты
 
-Запускай из корня репозитория в активированной `.venv`. Для юнит-тестов Docker не нужен.
+В активированной `.venv` после установки `requirements-dev.txt` запусти
+юнит-тесты. Им не нужны запущенные базы или брокер.
 
 ```bash
-python -m pip install -r requirements-dev.txt
 pytest -m "not integration"
 ```
 
-Интеграционные тесты используют PostgreSQL и Redis. Используй отдельную тестовую базу
-без чужих событий в outbox и останови relay и воркер на время проверки.
-Клиенты Kafka в этих тестах заменены моками.
+Для интеграционных тестов нужны PostgreSQL и Redis. Создай отдельную базу один
+раз, чтобы тестовый relay с моками не затронул рабочий outbox.
 
 ```bash
-python -m pip install --no-deps -r requirements-migrations.txt
 docker compose up -d --wait postgres redis
-pgmigrate -d db -t latest migrate
-pytest -m integration
+docker compose exec -T postgres createdb -U postgres moderation_test
 ```
 
-Команда `pytest` запускает обе группы тестов сервиса из `tests/`.
+В отдельном терминале с активированной `.venv` выполни команды ниже.
+Переменные окружения меняются только в этом терминале. Воркер и relay
+к тестовой базе подключать не нужно.
+
+```bash
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5435/moderation_test
+export REDIS_URL=redis://127.0.0.1:6379/1
+pgmigrate -d db -c "$DATABASE_URL" -t latest migrate
+pytest -m integration
+pytest
+```
+
+Контрольный запуск 22 декабря прошёл дважды, раздельно и общим набором.
+В `tests/` прошли 97 юнит-тестов и 50 интеграционных. Тесты используют моки Kafka,
+временные файлы и уникальные ID. Очистка проверяется на временных таблицах,
+а блокировка — двумя независимыми подключениями к PostgreSQL.
+
+Отдельные упражнения по asyncio и потокам из [ДЗ2](hw2/) можно проверить так
+
+```bash
+for dir in hw2/0*; do (cd "$dir" && python -m pytest -q) || exit 1; done
+```

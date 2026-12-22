@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable
 
 from asyncpg import Pool
 
-from repositories.database import acquire
+from clients.postgres import acquire
 from repositories.items import ItemsRepository
 from schemas import ModerationResult
 from storage.predictions import PredictionCache
@@ -54,7 +54,7 @@ class PredictionsRepository:
         # короткую запись результата с /close, не удерживая соединение на модели.
         async with acquire(self.pool) as connection, connection.transaction():
             active = await connection.fetchval(
-                "SELECT true FROM items WHERE id = $1 AND NOT is_closed FOR SHARE", item_id
+                "SELECT true FROM advertisements WHERE id = $1 AND NOT is_closed FOR SHARE", item_id
             )
             if not active:
                 return None
@@ -64,7 +64,7 @@ class PredictionsRepository:
     async def close(self, item_id: int) -> bool:
         async with acquire(self.pool) as connection, connection.transaction():
             closed = await connection.fetchval(
-                "UPDATE items SET is_closed = true WHERE id = $1 RETURNING id", item_id
+                "UPDATE advertisements SET is_closed = true WHERE id = $1 RETURNING id", item_id
             )
             if closed is None:
                 return False

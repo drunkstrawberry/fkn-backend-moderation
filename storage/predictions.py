@@ -1,12 +1,9 @@
 import asyncio
 import logging
 from collections.abc import Iterable
-from os import getenv
 
 from pydantic import ValidationError
 from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
 from observability.metrics import CACHE_REQUESTS
@@ -19,16 +16,6 @@ logger = logging.getLogger(__name__)
 # При смене статуса и закрытии удаляем ключи сразу, TTL ограничивает срок хранения.
 RESULT_TTL = 300
 PENDING_TTL = 5
-
-
-def redis_client() -> Redis:
-    return Redis.from_url(
-        getenv("REDIS_URL", "redis://localhost:6379/0"),
-        decode_responses=True,
-        socket_connect_timeout=0.15,
-        socket_timeout=0.15,
-        retry=Retry(NoBackoff(), 0),
-    )
 
 
 def task_key(task_id: int) -> str:

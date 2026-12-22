@@ -73,7 +73,7 @@ async def test_repositories_create_users_and_items(pool, stored_ad):
             "SELECT * FROM users WHERE id = $1", seller["id"]
         )
         stored_item = await connection.fetchrow(
-            "SELECT * FROM items WHERE id = $1", item["id"]
+            "SELECT * FROM advertisements WHERE id = $1", item["id"]
         )
 
     assert dict(stored_seller) == seller

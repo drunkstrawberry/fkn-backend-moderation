@@ -3,33 +3,29 @@ import base64
 import json
 import logging
 import random
+import signal
 from asyncio import Lock
 from datetime import UTC, datetime
 from uuid import UUID
 from weakref import WeakValueDictionary
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
 from aiokafka.errors import KafkaError
 from pydantic import AwareDatetime, BaseModel
 from prometheus_client import start_http_server
 
-from jobs.common import (
-    RECONNECT_INTERVAL,
-    TEMPORARY_DB_ERRORS,
-    kafka_bootstrap_servers,
-    kafka_producer,
-    publish,
-)
+from clients.kafka import kafka_consumer, kafka_producer, publish
+from clients.postgres import TEMPORARY_DB_ERRORS, acquire, create_pool
+from clients.redis import redis_client
 from observability.metrics import DLQ, MESSAGES, RETRIES, TASK_E2E
 from observability.tracing import configure_logging, trace_context
-from repositories.database import acquire
 from repositories.items import ItemsRepository
 from repositories.tasks import ModerationTasksRepository
 from schemas import MAX_ID, PositiveId
 from services.moderation import ModelError, moderation
-from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC, database_url
-from storage.predictions import PredictionCache, redis_client
+from settings import MODERATION_DLQ_TOPIC, RECONNECT_INTERVAL, WORKER_METRICS_PORT
+from storage.predictions import PredictionCache
 
 MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
@@ -186,19 +182,15 @@ async def process_in_context(
         MESSAGES.labels("failed").inc()
         return
 
-    while True:
-        try:
-            async with acquire(pool) as connection, connection.transaction():
-                tasks = ModerationTasksRepository(connection, cache)
-                if event is not None and not await tasks.claim_event(event.event_id):
-                    MESSAGES.labels("duplicate").inc()
-                    return
-                created_at = await tasks.fail(task_id, payload_id(payload, "item_id"), str(error))
-                await send_to_dlq(producer, message, error, attempts)
-            break
-        except TEMPORARY_DB_ERRORS as db_error:
-            logger.warning("Не удалось сохранить статус задачи %s: %s", task_id, db_error)
-            await asyncio.sleep(RECONNECT_INTERVAL)
+    # При недоступной БД откатываем транзакцию и выходим без commit offset.
+    # После переподключения Kafka доставит событие повторно.
+    async with acquire(pool) as connection, connection.transaction():
+        tasks = ModerationTasksRepository(connection, cache)
+        if event is not None and not await tasks.claim_event(event.event_id):
+            MESSAGES.labels("duplicate").inc()
+            return
+        created_at = await tasks.fail(task_id, payload_id(payload, "item_id"), str(error))
+        await send_to_dlq(producer, message, error, attempts)
     MESSAGES.labels("failed").inc()
     if created_at is not None:
         TASK_E2E.observe((datetime.now(UTC) - created_at).total_seconds())
@@ -210,44 +202,43 @@ async def consume(
     cache: PredictionCache,
     producer: AIOKafkaProducer,
     consumer: AIOKafkaConsumer,
+    stopping: asyncio.Event,
 ) -> None:
-    async for message in consumer:
-        await process_message(pool, cache, producer, message)
-        partition = TopicPartition(message.topic, message.partition)
-        await consumer.commit({partition: message.offset + 1})
+    while not stopping.is_set():
+        # Короткий опрос позволяет выйти и на пустой очереди. Если сигнал пришёл
+        # во время обработки, сначала заканчиваем сообщение и фиксируем offset.
+        batch = await consumer.getmany(timeout_ms=500, max_records=1)
+        if stopping.is_set():
+            return
+        for partition, messages in batch.items():
+            for message in messages:
+                await process_message(pool, cache, producer, message)
+                await consumer.commit({partition: message.offset + 1})
 
 
 async def main() -> None:
-    start_http_server(8001)
-    async with (
-        asyncpg.create_pool(database_url(), min_size=0, timeout=5, command_timeout=15) as pool,
-        redis_client() as redis,
-    ):
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stopping.set)
+
+    start_http_server(WORKER_METRICS_PORT)
+    async with create_pool() as pool, redis_client() as redis:
         cache = PredictionCache(redis)
-        while True:
+        while not stopping.is_set():
             try:
-                async with kafka_producer() as producer:
-                    consumer = AIOKafkaConsumer(
-                        MODERATION_TOPIC,
-                        bootstrap_servers=kafka_bootstrap_servers(),
-                        group_id="moderation-worker",
-                        enable_auto_commit=False,
-                        auto_offset_reset="earliest",
-                    )
-                    try:
-                        await consumer.start()
-                        logger.info("Воркер запущен")
-                        await consume(pool, cache, producer, consumer)
-                    finally:
-                        await consumer.stop()
+                async with kafka_producer() as producer, kafka_consumer() as consumer:
+                    logger.info("Воркер запущен")
+                    await consume(pool, cache, producer, consumer, stopping)
             except (KafkaError, *TEMPORARY_DB_ERRORS) as error:
-                logger.warning("Ошибка воркера: %s. Повтор через %s с", error, RECONNECT_INTERVAL)
-                await asyncio.sleep(RECONNECT_INTERVAL)
+                logger.warning("Ошибка воркера: %s. Offset не подтверждён", error)
+                try:
+                    await asyncio.wait_for(stopping.wait(), timeout=RECONNECT_INTERVAL)
+                except TimeoutError:
+                    continue
+    logger.info("Воркер остановлен")
 
 
 if __name__ == "__main__":
     configure_logging("worker")
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())

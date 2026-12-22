@@ -1,28 +1,27 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import asyncpg
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from clients.postgres import DatabaseUnavailable, create_pool
+from clients.redis import redis_client
 from observability.metrics import POOL_LIMIT, POOL_USED
 from observability.middleware import PrometheusMiddleware
 from observability.tracing import TraceMiddleware, configure_logging
-from repositories.database import DatabaseUnavailable
 from repositories.predictions import PredictionsRepository
 from routers.health import router as health_router
 from routers.predict import router as predict_router
 from schemas import ValidationErrorResponse, ValidationIssue
 from services.bulkhead import ModelBusy
 from services.moderation import ModelError, ModelTimeout
-from settings import database_url
-from storage.predictions import PredictionCache, redis_client
+from storage.predictions import PredictionCache
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with asyncpg.create_pool(database_url(), min_size=0) as pool, redis_client() as redis:
+    async with create_pool() as pool, redis_client() as redis:
         POOL_LIMIT.set(pool.get_max_size())
         POOL_USED.set_function(lambda: pool.get_size() - pool.get_idle_size())
         app.state.db_pool = pool

@@ -16,13 +16,13 @@ async def main() -> None:
                 ON CONFLICT DO NOTHING
             """)
             await db.execute("""
-                INSERT INTO items (id, seller_id, name, description, category, images_qty)
+                INSERT INTO advertisements (id, seller_id, name, description, category, images_qty)
                 SELECT i, 1000000, 'Test ' || i, 'Load test', 1, i % 2
                 FROM generate_series(1000001, 1001000) AS i
                 ON CONFLICT DO NOTHING
             """)
             count = await db.fetchval("""
-                SELECT count(*) FROM items
+                SELECT count(*) FROM advertisements
                 WHERE id BETWEEN 1000001 AND 1001000 AND seller_id = 1000000 AND NOT is_closed
             """)
             if count != 1000:

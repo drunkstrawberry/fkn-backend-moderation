@@ -1,34 +1,34 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from os import getenv
 
-import asyncpg
-from aiokafka import AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaTimeoutError
 
 from observability.tracing import trace_id
-from repositories.database import DatabaseUnavailable
-
-RECONNECT_INTERVAL = 5
-TEMPORARY_DB_ERRORS = (
-    DatabaseUnavailable,
-    OSError,
-    asyncpg.PostgresConnectionError,
-    asyncpg.CannotConnectNowError,
-    asyncpg.TooManyConnectionsError,
-    asyncpg.TransactionRollbackError,
-)
+from settings import KAFKA_BOOTSTRAP_SERVERS, KAFKA_GROUP_ID, MODERATION_TOPIC
 
 
-def kafka_bootstrap_servers() -> str:
-    return getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+@asynccontextmanager
+async def kafka_consumer() -> AsyncIterator[AIOKafkaConsumer]:
+    consumer = AIOKafkaConsumer(
+        MODERATION_TOPIC,
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        group_id=KAFKA_GROUP_ID,
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+    )
+    try:
+        await consumer.start()
+        yield consumer
+    finally:
+        await consumer.stop()
 
 
 @asynccontextmanager
 async def kafka_producer() -> AsyncIterator[AIOKafkaProducer]:
     producer = AIOKafkaProducer(
-        bootstrap_servers=kafka_bootstrap_servers(),
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         acks="all",
         request_timeout_ms=5_000,
     )

@@ -87,7 +87,7 @@ async def stored_ad(pool, cache, item_id, request):
                 "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id
             )
             await cache.delete_item(item_id, [task["id"] for task in tasks])
-            await connection.execute("DELETE FROM items WHERE id = $1", item_id)
+            await connection.execute("DELETE FROM advertisements WHERE id = $1", item_id)
             await connection.execute("DELETE FROM users WHERE id = $1", seller_id)
 
 

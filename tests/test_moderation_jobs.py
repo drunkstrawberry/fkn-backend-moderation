@@ -9,6 +9,7 @@ from aiokafka.errors import KafkaConnectionError
 from prometheus_client import REGISTRY
 from redis.exceptions import RedisError
 
+from clients import kafka
 from jobs import moderation_worker as worker
 from jobs.outbox_relay import publish_batch, update_outbox_metrics
 from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
@@ -127,7 +128,7 @@ async def test_worker_sends_failed_job_to_dlq(
     dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     retries = REGISTRY.get_sample_value("moderation_retries_total")
     if attempts == 1:
-        await pool.execute("DELETE FROM items WHERE id = $1", item_id)
+        await pool.execute("DELETE FROM advertisements WHERE id = $1", item_id)
     else:
         monkeypatch.setattr(
             worker.moderation, "has_violation", AsyncMock(side_effect=TimeoutError("Модель недоступна")),
@@ -164,24 +165,26 @@ async def test_worker_sends_failed_job_to_dlq(
 async def test_worker_commits_only_after_dlq(
     pool, cache, producer, queued_event, item_id, can_publish
 ):
-    await pool.execute("DELETE FROM items WHERE id = $1", item_id)
-    consumer = MagicMock(commit=AsyncMock())
-    consumer.__aiter__.return_value = [queued_event]
+    await pool.execute("DELETE FROM advertisements WHERE id = $1", item_id)
+    stopping = asyncio.Event()
+    partition = TopicPartition(MODERATION_TOPIC, 1)
+    consumer = MagicMock(commit=AsyncMock(), getmany=AsyncMock(return_value={partition: [queued_event]}))
 
     if can_publish:
         async def verify_processed(_offsets):
+            stopping.set()
             producer.send_and_wait.assert_awaited_once()
             assert await pool.fetchval(
                 "SELECT status FROM moderation_results WHERE id = $1", queued_event.task_id
             ) == "failed"
 
         consumer.commit.side_effect = verify_processed
-        await worker.consume(pool, cache, producer, consumer)
+        await worker.consume(pool, cache, producer, consumer, stopping)
         consumer.commit.assert_awaited_once_with({TopicPartition(MODERATION_TOPIC, 1): 8})
     else:
         producer.send_and_wait.side_effect = KafkaConnectionError()
         with pytest.raises(KafkaConnectionError):
-            await worker.consume(pool, cache, producer, consumer)
+            await worker.consume(pool, cache, producer, consumer, stopping)
         consumer.commit.assert_not_awaited()
         assert await pool.fetchval(
             "SELECT status FROM moderation_results WHERE id = $1", queued_event.task_id
@@ -286,3 +289,85 @@ async def test_relay_reports_backlog(pool, producer, queued_event):
     await update_outbox_metrics(pool)
     assert before - REGISTRY.get_sample_value("outbox_unpublished") == 1
     assert REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds") == 0
+
+
+async def test_stop_during_processing_finishes_one_message_and_commits(monkeypatch, producer):
+    stopping = asyncio.Event()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    partition = TopicPartition(MODERATION_TOPIC, 2)
+    message = SimpleNamespace(offset=15)
+    consumer = MagicMock(commit=AsyncMock(), getmany=AsyncMock(return_value={partition: [message]}))
+
+    async def hold(*_):
+        started.set()
+        await finish.wait()
+
+    monkeypatch.setattr(worker, "process_message", hold)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        group.create_task(worker.consume(MagicMock(), MagicMock(), producer, consumer, stopping))
+        await started.wait()
+        stopping.set()
+        consumer.commit.assert_not_awaited()
+        finish.set()
+    consumer.commit.assert_awaited_once_with({partition: 16})
+    consumer.getmany.assert_awaited_once_with(timeout_ms=500, max_records=1)
+
+
+async def test_stop_during_poll_leaves_message_for_another_worker(monkeypatch, producer):
+    stopping = asyncio.Event()
+
+    async def poll(**kwargs):
+        stopping.set()
+        return {TopicPartition(MODERATION_TOPIC, 0): [SimpleNamespace(offset=4)]}
+
+    consumer = MagicMock(getmany=AsyncMock(side_effect=poll), commit=AsyncMock())
+    handle = AsyncMock()
+    monkeypatch.setattr(worker, "process_message", handle)
+    await worker.consume(MagicMock(), MagicMock(), producer, consumer, stopping)
+    handle.assert_not_awaited()
+    consumer.commit.assert_not_awaited()
+
+
+async def test_retry_budget_and_dlq_without_database(monkeypatch, producer, retry_sleep):
+    event = worker.ModerationEvent(
+        event_id="bcc38cf2-ae22-4bed-bd21-081b4c29bd06", item_id=2, task_id=5,
+        created_at="2026-01-01T10:00:00Z",
+    )
+    handler = AsyncMock(side_effect=worker.TemporaryModerationError("timeout"))
+    monkeypatch.setattr(worker, "handle_event", handler)
+    error, attempts = await worker.handle_with_retry(MagicMock(), MagicMock(), event)
+    assert attempts == handler.await_count == 3
+    assert retry_sleep.await_count == 2
+    message = SimpleNamespace(
+        topic=MODERATION_TOPIC, key=b"2", value=event.model_dump_json().encode(), partition=1, offset=7
+    )
+    await worker.send_to_dlq(producer, message, error, attempts)
+    (topic,), kwargs = producer.send_and_wait.await_args
+    assert topic == MODERATION_DLQ_TOPIC
+    assert json.loads(kwargs["value"])["attempts"] == 3
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+async def test_consumer_group_uses_manual_commit_and_always_stops(fail_start):
+    consumer = AsyncMock()
+    if fail_start:
+        consumer.start.side_effect = KafkaConnectionError()
+    with patch.object(kafka, "AIOKafkaConsumer", return_value=consumer) as factory:
+        if fail_start:
+            with pytest.raises(KafkaConnectionError):
+                async with kafka.kafka_consumer():
+                    pytest.fail("Запуск consumer должен завершиться ошибкой")
+        else:
+            async with kafka.kafka_consumer() as started:
+                assert started is consumer
+                consumer.stop.assert_not_awaited()
+
+    factory.assert_called_once_with(
+        MODERATION_TOPIC,
+        bootstrap_servers=kafka.KAFKA_BOOTSTRAP_SERVERS,
+        group_id=kafka.KAFKA_GROUP_ID,
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+    )
+    consumer.stop.assert_awaited_once()

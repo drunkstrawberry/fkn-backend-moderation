@@ -1,12 +1,8 @@
-import asyncio
-
-import asyncpg
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from redis.exceptions import RedisError
 
-from repositories.database import DatabaseUnavailable, acquire
+from clients import postgres, redis
 
 router = APIRouter()
 
@@ -24,15 +20,8 @@ async def live() -> dict[str, str]:
 @router.get("/health/ready")
 async def ready(request: Request) -> JSONResponse:
     state = request.app.state
-    try:
-        async with asyncio.timeout(0.5), acquire(state.db_pool) as connection:
-            await connection.fetchval("SELECT 1")
-    except (DatabaseUnavailable, asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError):
+    if not await postgres.is_ready(state.db_pool):
         return JSONResponse({"status": "unavailable", "dependency": "postgres"}, status_code=503)
-
-    try:
-        async with asyncio.timeout(0.25):
-            await state.cache.redis.ping()
-    except (RedisError, OSError):
+    if not await redis.is_ready(state.cache.redis):
         return JSONResponse({"status": "degraded", "dependency": "redis"})
     return JSONResponse({"status": "ok"})

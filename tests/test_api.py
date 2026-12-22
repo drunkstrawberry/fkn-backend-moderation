@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch
 
 import pytest
@@ -110,3 +111,13 @@ def test_predict_returns_500_when_rule_lookup_fails(ad):
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Не удалось проверить объявление"}
+
+
+def test_predict_background_audit_uses_request_id(ad, audit_log):
+    response = client.post("/predict", json=ad, headers={"X-Request-ID": "audit-42"})
+    assert response.status_code == 200
+    record = json.loads(audit_log.read_text())
+    assert record["trace_id"] == "audit-42"
+    assert record["endpoint"] == "/predict"
+    assert record["item_id"] == 42
+    assert record["is_violation"] is True

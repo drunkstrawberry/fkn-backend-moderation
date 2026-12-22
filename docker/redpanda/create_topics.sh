@@ -12,5 +12,5 @@ create_topic() {
     docker compose exec -T redpanda rpk topic create "$1" -p "$2"
 }
 
-create_topic moderation.requests 3
-create_topic moderation.requests.dlq 1
+create_topic "${MODERATION_TOPIC:-moderation.requests}" 3
+create_topic "${MODERATION_DLQ_TOPIC:-moderation.requests.dlq}" 1

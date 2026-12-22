@@ -52,3 +52,9 @@ class OutboxRepository:
         await self.connection.execute(
             "UPDATE outbox SET published_at = now() WHERE event_id = $1", event_id
         )
+
+    async def backlog(self) -> Record:
+        return await self.connection.fetchrow("""
+            SELECT count(*), coalesce(extract(epoch FROM now() - min(created_at)), 0)
+            FROM outbox WHERE published_at IS NULL
+        """)
