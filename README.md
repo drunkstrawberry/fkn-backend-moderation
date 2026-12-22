@@ -15,12 +15,12 @@ FastAPI проверяет объявление сразу или ставит �
 
 ## Запуск
 
-Нужны Python 3.13 и Docker Compose. Работай из корня ветки `codex/final-project`.
+Нужны Python 3.13 и Docker Compose. Итоговый проект находится в ветке `final-project`.
 
 ```bash
-git clone --branch codex/final-project https://github.com/drunkstrawberry/fkn-backend-moderation.git
+git clone --branch final-project https://github.com/drunkstrawberry/fkn-backend-moderation.git
 cd fkn-backend-moderation
-python3 -m venv .venv
+python3.13 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 python -m pip install --no-deps -r requirements-migrations.txt
@@ -52,13 +52,21 @@ Compose запускает PostgreSQL, Redis, Redpanda, Redpanda Console, Promet
 
 ### Процессы
 
-В каждом из трёх терминалов выполни `source .venv/bin/activate`. В примере задержка
-модели ограничена 50–300 мс для воспроизводимой демонстрации. Параметры по
-умолчанию перечислены [ниже](#метрики-и-доступность).
+Запусти API, relay и воркер в трёх отдельных терминалах. В каждом перейди в корень
+проекта и выполни `source .venv/bin/activate`. Для примеров задержка модели ограничена
+50–300 мс. По умолчанию она составляет от 100 мс до 6 с, а через 3 с срабатывает
+[таймаут](#метрики-и-доступность).
 
 ```bash
-# API
+# API для проверки логов и нагрузочных тестов
 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 uvicorn main:app --host 0.0.0.0 --port 8000 2>logs/api.log
+```
+
+Для разработки с автоперезагрузкой можно запустить API командой из задания.
+Выбери один способ запуска API. Оба используют порт 8000.
+
+```bash
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 fastapi dev --host 0.0.0.0 2>logs/api.log
 ```
 
 ```bash
@@ -75,8 +83,8 @@ MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker 2>
 [Prometheus](http://127.0.0.1:9090/targets) · [Grafana](http://127.0.0.1:3000)
 
 ```bash
-curl -sS http://127.0.0.1:8000/health/ready
-curl -sS -X POST 'http://127.0.0.1:8000/simple_predict?item_id=1000004'
+curl -sS -w '\n' http://127.0.0.1:8000/health/ready
+curl -sS -w '\n' -X POST 'http://127.0.0.1:8000/simple_predict?item_id=1000004'
 ```
 
 При готовых зависимостях ответы будут `{"status":"ok"}` и `true`.
@@ -115,9 +123,9 @@ curl http://127.0.0.1:8000/predict \
 | 200 | Булево значение. `true` означает нарушение и возвращается для неподтверждённого продавца при нуле изображений. Для подтверждённого продавца или объявления с изображениями возвращается `false`. |
 | 400 | Объект с массивом `detail`. У каждой ошибки есть путь к полю (`loc`), сообщение (`msg`) и тип (`type`). |
 | 500 | Ошибка модели или правил модерации. |
-| 503 | Модель не уложилась в таймаут. Можно отправить запрос через `/async_predict`. |
+| 503 | Модель не уложилась в таймаут или все слоты заняты. При перегрузке ответ содержит `Retry-After: 1`. |
 
-Модель ждёт от 100 мс до 6 с перед каждой оценкой. `/predict` проверяет данные
+По умолчанию модель ждёт от 100 мс до 6 с перед каждой оценкой. `/predict` проверяет данные
 из тела запроса заново, так как у одного `item_id` могут быть разные входные данные.
 
 ## POST /simple_predict
@@ -143,23 +151,35 @@ done
 Оба запроса вернут `true`. Второй получит ответ без обращения к PostgreSQL и модели.
 Если нарушений нет, ручка возвращает `false`. Такой ответ тоже кэшируется.
 При некорректном или пропущенном `item_id` код ответа — `400`,
-при отсутствии объявления — `404`, при ошибке модели — `500`, при таймауте модели или пула — `503`.
+при отсутствии объявления — `404`, при ошибке модели — `500`, при перегрузке
+или таймауте модели либо пула — `503`.
 
 ## Асинхронная модерация
 
-```bash
-curl -X POST http://127.0.0.1:8000/async_predict \
-  -H 'Content-Type: application/json' -d '{"item_id":42}'
-# HTTP 202: {"task_id":1,"status":"pending"}
+Используй объявление 42 из предыдущего примера до вызова `/close`.
+В терминале с активированной `.venv` отправь `POST /async_predict` с JSON-телом.
+API вернёт `202` и `task_id`. Пример подставляет этот ID в `GET /moderation_result/{task_id}`
+и проверяет статус раз в секунду, максимум 20 раз.
 
-curl http://127.0.0.1:8000/moderation_result/1
-# {"task_id":1,"status":"completed","is_violation":true,"error_message":null}
+```bash
+accepted=$(curl -fsS http://127.0.0.1:8000/async_predict \
+  -H 'Content-Type: application/json' -d '{"item_id":42}')
+echo "$accepted"
+task_id=$(echo "$accepted" | python -c 'import json, sys; print(json.load(sys.stdin)["task_id"])')
+
+for i in {1..20}; do
+  result=$(curl -fsS "http://127.0.0.1:8000/moderation_result/$task_id") || break
+  echo "$result"
+  echo "$result" | grep -q '"pending"' || break
+  sleep 1
+done
 ```
 
-В запросе результата подставь полученный `task_id`. Пока воркер не закончит работу,
-статус будет `pending`. При ошибке статус станет `failed`, а причина появится
-в `error_message`. Для неизвестного объявления или задачи API вернёт `404`,
-для некорректного идентификатора — `400`.
+Пока воркер обрабатывает задачу, статус будет `pending`. Для объявления 42
+ожидаются `status="completed"` и `is_violation=true`. Если через 20 проверок
+статус ещё `pending`, проверь логи relay и воркера. При ошибке статус станет
+`failed`, а причина появится в `error_message`. Для неизвестного объявления
+или задачи API вернёт `404`, для некорректного идентификатора — `400`.
 
 API сохраняет задачу и событие одной транзакцией PostgreSQL. Relay отправляет событие
 с ключом `item_id`. Если процесс завершится между публикацией и коммитом, relay
@@ -293,7 +313,8 @@ PostgreSQL и Redis. Проверки и запросы метрик исклю�
 * После `docker compose stop redis` готовность вернула `200` и
   `{"status":"degraded","dependency":"redis"}`, а `/simple_predict` — `200`.
   Таймауты Redis на подключение и ответ составляют 150 мс. Ошибки пишутся
-  в журнал и в `cache_requests_total{result="error"}`.
+  в журнал и в `cache_requests_total{result="error"}`. Счётчик учитывает
+  чтение и запись отдельно, поэтому за один HTTP-запрос может вырасти на два.
 * После `docker compose start redis` первый запрос занял 177 мс, повторный — 2,93 мс.
 * После `docker compose stop postgres` готовность вернула `503`, а liveness — `200`.
   После `docker compose start postgres` готовность снова вернула `200`.
@@ -318,7 +339,7 @@ MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0 MODEL_MAX_CONC
 
 ```bash
 python -m scripts.seed
-docker compose run --rm k6 run -e RATE=100 -e DURATION=35s /scripts/k6.js
+docker compose run --rm -T k6 run -e RATE=100 -e DURATION=35s /scripts/k6.js
 ```
 
 Холодную серию начинай с пустой базы Redis. Например, укажи для API и воркера
@@ -421,11 +442,16 @@ done
 
 Для проверки [алерта](observability/prometheus/alerts.yml) используй пустой кэш
 и отдельный Prometheus без накопленной истории. Перезапусти API с вероятностью
-отказа 20%, затем запусти k6 в другом терминале.
+отказа 20%.
 
 ```bash
 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 MODEL_MAX_CONCURRENCY=0 uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
-docker compose run --rm k6 run -e RATE=6 -e DURATION=105s /scripts/k6.js
+```
+
+В другом терминале запусти k6 и следи за [состоянием алерта](http://127.0.0.1:9090/alerts).
+
+```bash
+docker compose run --rm -T k6 run -e RATE=6 -e DURATION=105s /scripts/k6.js
 ```
 
 22 декабря при 6 RPS за 105 секунд k6 зарегистрировал 99 ошибок на 631 запрос
@@ -472,7 +498,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
 В другом терминале запусти нагрузку.
 
 ```bash
-docker compose run --rm k6 run -e RATE=3800 -e SECONDS=20 /scripts/bulkhead.js
+docker compose run --rm -T k6 run -e RATE=3800 -e SECONDS=20 /scripts/bulkhead.js
 ```
 
 ### Результаты четырёх прогонов
@@ -533,14 +559,25 @@ Relay добавляет его в Kafka-заголовок `trace_id`. Ворк
 Запусти процессы по инструкции [выше](#процессы). Логи трёх процессов пишутся
 в разные файлы в `logs/`. Перенаправление `2>` при новом запуске очищает файл.
 
-В скринкасте использован следующий запрос. Выполни `grep` после обработки задачи.
+Чтобы увидеть заголовок Kafka, сначала запусти чтение следующего сообщения
+в отдельном терминале на тестовом стенде. Команда не входит в группу воркера.
+
+```bash
+docker compose exec -T redpanda rpk topic consume moderation.requests -o end -n 1 -f '%h{%k=%v } %v\n'
+```
+
+В другом терминале отправь запрос из скринкаста.
 
 ```bash
 curl -i http://127.0.0.1:8000/async_predict \
   -H 'Content-Type: application/json' \
   -H 'X-Request-ID: final-demo-44' \
   -d '{"item_id":1000004}'
+```
 
+После завершения задачи найди её в логах всех трёх процессов.
+
+```bash
 grep -h 'final-demo-44' logs/api.log logs/relay.log logs/worker.log
 ```
 
@@ -553,13 +590,6 @@ grep -h 'final-demo-44' logs/api.log logs/relay.log logs/worker.log
 {"time": "2026-12-22T14:44:58.885+00:00", "process": "api", "level": "INFO", "trace_id": "final-demo-44", "message": "Задача 44 сохранена вместе с событием outbox"}
 {"time": "2026-12-22T14:44:58.967+00:00", "process": "relay", "level": "INFO", "trace_id": "final-demo-44", "message": "Событие 9c68bfd8-5903-4a9c-99b2-556dad17fb67 отправлено в moderation.requests"}
 {"time": "2026-12-22T14:44:59.115+00:00", "process": "worker", "level": "INFO", "trace_id": "final-demo-44", "message": "Задача 44 завершена, событие 9c68bfd8-5903-4a9c-99b2-556dad17fb67"}
-```
-
-В Redpanda можно проверить заголовок Kafka без участия в группе воркера.
-На отдельном стенде начни чтение перед новым запросом `/async_predict`.
-
-```bash
-docker compose exec -T redpanda rpk topic consume moderation.requests -o end -n 1 -f '%h{%k=%v } %v\n'
 ```
 
 В записи на 00:10 видны `trace_id=final-demo-44`, `task_id=44` и тот же
